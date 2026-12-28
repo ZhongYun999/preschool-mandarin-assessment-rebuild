@@ -19,7 +19,8 @@ from app.media.fixed_audio import AudioStore, FixedAudio
 from app.papers.paper import PaperEntry
 from app.sessions.assessment_session import Attempt, SessionTask, redo_attempt, start_attempt
 from app.sessions.close_manifest import IncompleteSession, SessionTaskIntegrityError, close_session
-from app.sessions.submission import Playback, finish_playback, start_playback, submit_instruction
+from app.sessions.submission import Playback, finish_playback, start_playback
+from app.task_types.instruction import submit_instruction
 from app.taskbank.image_store import ImageStore
 from app.taskbank.models import Asset, TaskRevision
 

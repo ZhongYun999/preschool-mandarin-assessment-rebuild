@@ -1,9 +1,10 @@
-"""Playback facts and the first formal submission handler.
+"""Playback facts and atomic acceptance of validated submissions.
 
 Internal services require caller authorization and a caller-owned transaction.
 """
 
 import hashlib
+from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID, uuid4
 
@@ -27,7 +28,7 @@ from app.database import Base
 from app.media.fixed_audio import FixedAudio
 from app.media.recording import recording_busy
 from app.papers.paper import EvaluationPlan, PaperEntry
-from app.sessions.assessment_session import AssessmentSession, Attempt, _identity, _lock_task
+from app.sessions.assessment_session import Attempt, _identity, _lock_task
 from app.taskbank.models import TaskRevision
 
 
@@ -137,13 +138,80 @@ def _open(task, attempt):
         raise ValueError("Attempt is not current and open")
 
 
-def _completed(session, attempt_id, kind):
-    rows = session.scalars(select(Playback).where(Playback.attempt_id == attempt_id)).all()
-    originals = {row.playback_id for row in rows if row.kind == kind}
-    return any(
-        row.status == "COMPLETED"
-        and (row.kind == kind or (row.kind == "TECHNICAL_RETRY" and row.retry_of_id in originals))
-        for row in rows
+@dataclass(frozen=True)
+class PlaybackFacts:
+    """One attempt's playback history, read afresh for each transaction."""
+
+    rows: list[Playback]
+    guide_complete: bool
+    initial_complete: bool
+    busy: bool
+    recovered: set[UUID]
+
+    @property
+    def answer_ready(self):
+        return self.guide_complete and self.initial_complete and not self.busy
+
+    def fixed_role(self, kind):
+        if self.busy:
+            return None
+        if kind == "GUIDE" and not self.guide_complete and not self.initial_complete:
+            return "guide"
+        if kind == "INITIAL_PROMPT" and self.guide_complete and not self.initial_complete:
+            return "prompt"
+        if kind == "USER_REPLAY" and self.answer_ready:
+            return "prompt"
+        return None
+
+    def retry_role(self, original):
+        if original.status == "FAILED" and original.playback_id not in self.recovered:
+            return self.fixed_role(original.kind)
+        return None
+
+    def fixed_actions(self, db, entry_id, *, include_replay):
+        if self.busy:
+            return ["FINISH_PLAYBACK", "REDO_ATTEMPT"]
+        actions = ["REDO_ATTEMPT"]
+        if self.answer_ready and not include_replay:
+            return actions
+        ready = set(
+            db.scalars(
+                select(FixedAudio.role).where(
+                    FixedAudio.paper_entry_id == entry_id, FixedAudio.status == "READY"
+                )
+            )
+        )
+        kinds = (
+            ("GUIDE", "INITIAL_PROMPT", "USER_REPLAY")
+            if include_replay
+            else ("GUIDE", "INITIAL_PROMPT")
+        )
+        for kind in kinds:
+            if self.fixed_role(kind) in ready:
+                actions.append(f"START_{kind}")
+        if any(row.kind in kinds and self.retry_role(row) in ready for row in self.rows):
+            actions.append("RETRY_PLAYBACK")
+        return actions
+
+
+def playback_facts(db, attempt_id, guide_text):
+    rows = list(
+        db.scalars(
+            select(Playback)
+            .where(Playback.attempt_id == attempt_id)
+            .execution_options(populate_existing=True)
+        )
+    )
+    recovered = {
+        p.retry_of_id for p in rows if p.kind == "TECHNICAL_RETRY" and p.status == "COMPLETED"
+    }
+    completed = {p.kind for p in rows if p.status == "COMPLETED" or p.playback_id in recovered}
+    return PlaybackFacts(
+        rows,
+        not guide_text or "GUIDE" in completed,
+        "INITIAL_PROMPT" in completed,
+        any(p.status == "STARTED" for p in rows),
+        recovered,
     )
 
 
@@ -224,14 +292,13 @@ def start_playback(
     revision = _revision(session, task)
     if revision.task_type not in ("instruction", "repetition", "qa", "speaking"):
         raise ValueError("Unsupported task type")
-    if revision.task_type == "speaking" and recording_busy(session, attempt_id):
+    if revision.task_type in ("speaking", "repetition", "qa") and recording_busy(
+        session, attempt_id
+    ):
         raise ValueError("Recording in progress")
-    if revision.task_type in ("repetition", "qa") and recording_busy(session, attempt_id):
-        raise ValueError("Recording in progress")
-    if _busy(session, attempt_id):
+    facts = playback_facts(session, attempt_id, revision.guide_text)
+    if facts.busy:
         raise ValueError("Playback in progress")
-    guide_done = not revision.guide_text or _completed(session, attempt_id, "GUIDE")
-    initial_done = _completed(session, attempt_id, "INITIAL_PROMPT")
     original = session.get(Playback, retry_of_id) if retry_of_id else None
     if revision.task_type == "speaking" and (
         kind == "USER_REPLAY"
@@ -355,33 +422,14 @@ def start_playback(
             raise ValueError("Invalid technical retry")
         if revision.task_type == "speaking" and original.kind == "USER_REPLAY":
             raise ValueError("Speaking replay is not available")
-        role = "guide" if original.kind == "GUIDE" else "prompt"
-        if (
-            (original.kind == "GUIDE" and guide_done)
-            or (original.kind == "INITIAL_PROMPT" and initial_done)
-            or session.scalar(
-                select(Playback.playback_id).where(
-                    Playback.retry_of_id == original.playback_id, Playback.status == "COMPLETED"
-                )
-            )
-            is not None
-        ):
+        role = facts.retry_role(original)
+        if role is None:
             raise ValueError("Delivery already completed")
     else:
         if retry_of_id is not None:
             raise ValueError("Unexpected retry identity")
-        if kind == "GUIDE" and revision.guide_text and not guide_done and not initial_done:
-            role = "guide"
-        elif (
-            kind == "INITIAL_PROMPT"
-            and guide_done
-            and not initial_done
-            or kind == "USER_REPLAY"
-            and guide_done
-            and initial_done
-        ):
-            role = "prompt"
-        else:
+        role = facts.fixed_role(kind)
+        if role is None:
             raise ValueError("Playback is not allowed in this stage")
     audio = session.scalar(
         select(FixedAudio).where(
@@ -505,54 +553,6 @@ def finish_playback(
     row.status = result
     session.flush()
     return row
-
-
-def submit_instruction(
-    session: Session,
-    *,
-    session_id: UUID,
-    session_task_id: UUID,
-    attempt_id: UUID,
-    submit_request_id: str,
-    selected_choice_id: str,
-) -> Submission:
-    _identity(submit_request_id)
-    task, attempt = _locked(session, session_id, session_task_id, attempt_id, allow_closed=True)
-    existing = session.scalar(
-        select(Submission).where(
-            Submission.session_task_id == session_task_id,
-            Submission.submit_request_id == submit_request_id,
-        )
-    )
-    if existing:
-        if (
-            existing.attempt_id != attempt_id
-            or existing.inputs.get("selected_choice_id") != selected_choice_id
-        ):
-            raise ValueError("Submission request conflicts")
-        return existing
-    if session.get(AssessmentSession, session_id).status != "IN_PROGRESS":
-        raise ValueError("Session is not in progress")
-    revision = _revision(session, task)
-    if revision.task_type != "instruction" or selected_choice_id not in ("A", "B", "C"):
-        raise ValueError("Invalid instruction answer")
-    if (
-        (revision.guide_text and not _completed(session, attempt_id, "GUIDE"))
-        or not _completed(session, attempt_id, "INITIAL_PROMPT")
-        or _busy(session, attempt_id)
-    ):
-        raise ValueError("Input is not ready")
-    replay_ids = effective_replay_ids(session, attempt_id)
-    return _accept_submission(
-        session,
-        task=task,
-        attempt=attempt,
-        request_id=submit_request_id,
-        inputs={
-            "selected_choice_id": selected_choice_id,
-            "replay_playback_ids": [str(p) for p in replay_ids],
-        },
-    )
 
 
 def _accept_submission(session: Session, *, task, attempt: Attempt, request_id: str, inputs: dict):

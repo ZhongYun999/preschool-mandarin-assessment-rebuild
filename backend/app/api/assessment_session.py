@@ -10,13 +10,13 @@ from sqlalchemy.orm import Session
 from app.api.assessment_auth import assessment_read_db, require_read_session_access
 from app.api.assessment_repetition import get_recording_store
 from app.api.teacher_api import get_audio_store
-from app.media.fixed_audio import AudioStore, FixedAudio
+from app.media.fixed_audio import AudioStore
 from app.media.recording import Recording
 from app.media.recording_store import RecordingStore
 from app.papers.paper import PaperEntry
 from app.scoring.models import FinalScoreResult
 from app.sessions.assessment_session import AssessmentSession, Attempt, SessionTask
-from app.sessions.submission import Playback, Submission, _busy, _completed, effective_replay_ids
+from app.sessions.submission import Playback, Submission, effective_replay_ids, playback_facts
 from app.task_types.speaking import (
     SpeakingSegment,
     finish_qualification,
@@ -66,48 +66,6 @@ class SessionState(BaseModel):
     tasks: list[TaskState]
 
 
-def _instruction_actions(db, attempt, guide_text, entry_id):
-    actions = ["REDO_ATTEMPT"]
-    if _busy(db, attempt.attempt_id):
-        return ["FINISH_PLAYBACK", *actions]
-    guide_done = not guide_text or _completed(db, attempt.attempt_id, "GUIDE")
-    prompt_done = _completed(db, attempt.attempt_id, "INITIAL_PROMPT")
-    ready_roles = set(
-        db.scalars(
-            select(FixedAudio.role).where(
-                FixedAudio.paper_entry_id == entry_id, FixedAudio.status == "READY"
-            )
-        )
-    )
-    if not guide_done and not prompt_done:
-        if "guide" in ready_roles:
-            actions.append("START_GUIDE")
-    elif guide_done and not prompt_done:
-        if "prompt" in ready_roles:
-            actions.append("START_INITIAL_PROMPT")
-    elif guide_done and prompt_done:
-        if "prompt" in ready_roles:
-            actions.append("START_USER_REPLAY")
-        actions.append("SUBMIT_INSTRUCTION")
-    rows = list(db.scalars(select(Playback).where(Playback.attempt_id == attempt.attempt_id)))
-    completed_retries = {
-        p.retry_of_id for p in rows if p.kind == "TECHNICAL_RETRY" and p.status == "COMPLETED"
-    }
-    if any(
-        p.status == "FAILED"
-        and ("guide" if p.kind == "GUIDE" else "prompt") in ready_roles
-        and p.playback_id not in completed_retries
-        and (
-            p.kind == "USER_REPLAY"
-            or (p.kind == "GUIDE" and not guide_done)
-            or (p.kind == "INITIAL_PROMPT" and not prompt_done)
-        )
-        for p in rows
-    ):
-        actions.append("RETRY_PLAYBACK")
-    return actions
-
-
 @router.get("/sessions/{session_id}", response_model=SessionState)
 def session_state(
     session_id: UUID,
@@ -145,11 +103,10 @@ def session_state(
         )
         recording_in_progress = any(r.status == "STARTED" for r in recordings)
         saved_recording_ids = [r.recording_id for r in recordings if r.status == "SAVED"]
-        guide_complete = bool(
-            attempt and (not guide_text or _completed(db, attempt.attempt_id, "GUIDE"))
-        )
-        initial_complete = bool(attempt and _completed(db, attempt.attempt_id, "INITIAL_PROMPT"))
-        playback_in_progress = bool(attempt and _busy(db, attempt.attempt_id))
+        playback = playback_facts(db, attempt.attempt_id, guide_text) if attempt else None
+        guide_complete = bool(playback and playback.guide_complete)
+        initial_complete = bool(playback and playback.initial_complete)
+        playback_in_progress = bool(playback and playback.busy)
         segments = (
             list(
                 db.scalars(
@@ -240,9 +197,7 @@ def session_state(
                     replay_available = True
                 except ValueError:
                     pass
-            playback_rows = list(
-                db.scalars(select(Playback).where(Playback.attempt_id == attempt.attempt_id))
-            )
+            playback_rows = playback.rows
             roots = {p.playback_id: p for p in playback_rows if p.kind == "USER_REPLAY"}
             replay_rows = [
                 p
@@ -269,21 +224,20 @@ def session_state(
                 if task_type in ("repetition", "qa") and recording_in_progress:
                     actions = ["UPLOAD_RECORDING", "CANCEL_RECORDING", "REDO_ATTEMPT"]
                 else:
-                    actions = _instruction_actions(db, attempt, guide_text, task.paper_entry_id)
-                    if task_type in ("repetition", "qa") and "SUBMIT_INSTRUCTION" in actions:
-                        actions.remove("SUBMIT_INSTRUCTION")
-                        actions.append("START_RECORDING")
-                        if saved_recording_ids:
-                            actions.append(
-                                "SUBMIT_REPETITION" if task_type == "repetition" else "SUBMIT_QA"
-                            )
+                    actions = playback.fixed_actions(db, task.paper_entry_id, include_replay=True)
+                    if playback.answer_ready:
+                        if task_type == "instruction":
+                            actions.append("SUBMIT_INSTRUCTION")
+                        else:
+                            actions.append("START_RECORDING")
+                            if saved_recording_ids:
+                                actions.append(
+                                    "SUBMIT_REPETITION"
+                                    if task_type == "repetition"
+                                    else "SUBMIT_QA"
+                                )
             elif attempt.status == "OPEN" and task_type == "speaking":
-                actions = _instruction_actions(db, attempt, guide_text, task.paper_entry_id)
-                actions = [
-                    a for a in actions if a not in ("START_USER_REPLAY", "SUBMIT_INSTRUCTION")
-                ]
-                if guide_complete and initial_complete:
-                    actions = [a for a in actions if a != "RETRY_PLAYBACK"]
+                actions = playback.fixed_actions(db, task.paper_entry_id, include_replay=False)
                 if help_request is not None:
                     actions = ["REDO_ATTEMPT"]
                     if help_request.status in ("FAILED", "UNKNOWN"):
@@ -314,12 +268,7 @@ def session_state(
                                 actions.append("VOID_HELP")
                 elif recording_in_progress:
                     actions = ["UPLOAD_RECORDING", "CANCEL_RECORDING", "REDO_ATTEMPT"]
-                elif (
-                    guide_complete
-                    and initial_complete
-                    and not playback_in_progress
-                    and not pending_asr
-                ):
+                elif playback.answer_ready and not pending_asr:
                     actions.append("START_RECORDING")
                     actions.append("REQUEST_HELP")
                     if replay_available:

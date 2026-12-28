@@ -10,7 +10,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from app.database import Base
 from app.media.recording import Recording, recording_busy
 from app.sessions.assessment_session import _identity
-from app.sessions.submission import _busy, _completed, _locked, _open, _revision
+from app.sessions.submission import _busy, _locked, _open, _revision, playback_facts
 from app.task_types.simple_recording import _recording
 from app.task_types.speaking_asr import SpeakingASR
 
@@ -67,6 +67,7 @@ def finish_qualification(db, task, attempt, revision, store, *, lock_policy=Fals
     minimum = policy.minimum_duration_seconds if policy else None
     minimum_met = bool(policy and total >= minimum)
     reason = None
+    facts = playback_facts(db, attempt.attempt_id, revision.guide_text)
     owner = db.get(AssessmentSession, task.session_id)
     if not policy or not math.isfinite(minimum) or minimum <= 0:
         reason = "SPEAKING_POLICY_UNAVAILABLE"
@@ -76,13 +77,11 @@ def finish_qualification(db, task, attempt, revision, store, *, lock_policy=Fals
         or attempt.status != "OPEN"
     ):
         reason = "ATTEMPT_NOT_OPEN"
-    elif (
-        revision.guide_text and not _completed(db, attempt.attempt_id, "GUIDE")
-    ) or not _completed(db, attempt.attempt_id, "INITIAL_PROMPT"):
+    elif not facts.guide_complete or not facts.initial_complete:
         reason = "INITIAL_DELIVERY_INCOMPLETE"
     elif (
         recording_busy(db, attempt.attempt_id)
-        or _busy(db, attempt.attempt_id)
+        or facts.busy
         or active_help(db, attempt.attempt_id) is not None
     ):
         reason = "OPERATION_IN_PROGRESS"
@@ -292,9 +291,7 @@ def replay_allowed(db, attempt_id, revision):
     from app.task_types.speaking_guidance import active_help
 
     return not (
-        (revision.guide_text and not _completed(db, attempt_id, "GUIDE"))
-        or not _completed(db, attempt_id, "INITIAL_PROMPT")
-        or _busy(db, attempt_id)
+        not playback_facts(db, attempt_id, revision.guide_text).answer_ready
         or recording_busy(db, attempt_id)
         or active_help(db, attempt_id) is not None
         or db.scalar(
@@ -359,9 +356,7 @@ def start(db: Session, *, session_id, session_task_id, attempt_id, request_id):
     if previous is not None:
         return previous
     if (
-        (revision.guide_text and not _completed(db, attempt_id, "GUIDE"))
-        or not _completed(db, attempt_id, "INITIAL_PROMPT")
-        or _busy(db, attempt_id)
+        not playback_facts(db, attempt_id, revision.guide_text).answer_ready
         or recording_busy(db, attempt_id)
         or active_help(db, attempt_id) is not None
         or db.scalar(
