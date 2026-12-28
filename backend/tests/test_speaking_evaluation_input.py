@@ -2,15 +2,20 @@
 
 from copy import deepcopy
 from datetime import timedelta
+from functools import cache
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from test_qa_http import wav
 from test_speaking_process_asr import REQUIREMENT, FakeASR, ready, segment
 from test_teacher_api import AUTH
 
+from app.api import assessment_repetition
 from app.api.assessment_repetition import get_recording_store
 from app.api.teacher_review import get_scoring_registry
 from app.evaluation.identity import InputIdentityConflict
@@ -26,6 +31,7 @@ from app.evaluation.worker import (
     schedule,
 )
 from app.main import app
+from app.media.audio_inspection import AudioTools, inspect_audio
 from app.papers.paper import PaperEntry
 from app.scoring.registry import EvaluationContract, Registry
 from app.sessions.submission import Submission
@@ -74,6 +80,21 @@ class OfflineAdapter:
         return result.payload.get("text") == "offline"
 
 
+@cache
+def _sample_info():
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "sample.wav"
+        path.write_bytes(wav())
+        return inspect_audio(path, AudioTools())
+
+
+def _inspect_upload(path, tools):
+    # Reuse the real frozen probe result only for the exact synthetic sample.
+    if tools == AudioTools() and path.read_bytes() == wav():
+        return _sample_info()
+    return inspect_audio(path, tools)
+
+
 def make_case(db, client, flow, monkeypatch, count, requirements=None, contracts=None):
     import test_speaking_checkpoint_a as fixtures
 
@@ -109,9 +130,11 @@ def make_case(db, client, flow, monkeypatch, count, requirements=None, contracts
         ).status_code
         == 200
     )
-    for i in range(count):
-        operation, _ = segment(client, root, base, headers, aid, f"record-{i}")
-        assert execute_asr(db, claim_asr(db, operation, REQUIREMENT), FakeASR())
+    with monkeypatch.context() as upload:
+        upload.setattr(assessment_repetition, "inspect_audio", _inspect_upload)
+        for i in range(count):
+            operation, _ = segment(client, root, base, headers, aid, f"record-{i}")
+            assert execute_asr(db, claim_asr(db, operation, REQUIREMENT), FakeASR())
     response = client.post(
         base + "/submissions/speaking",
         headers=headers,

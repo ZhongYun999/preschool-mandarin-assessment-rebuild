@@ -5,6 +5,7 @@ from dataclasses import asdict
 from datetime import timedelta
 
 import pytest
+from audio_helpers import wav_spec
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -30,7 +31,6 @@ from app.evaluation.speaking_qwen_worker import (
 from app.evaluation.worker import KnownFailure
 from app.evaluation.worker import claim_job as claim_evaluation_job
 from app.media.audio_inspection import AudioTools
-from app.media.audio_normalization import AudioSpec
 from app.media.recording_store import RecordingStore
 from app.scoring.registry import PRODUCTION_REGISTRY, EvaluationContract
 
@@ -39,7 +39,7 @@ pytest_plugins = ("test_speaking_process_asr",)
 
 def setup_case(db, client, flow, monkeypatch, tmp_path, count):
     tools = AudioTools()
-    spec = AudioSpec("wav", "pcm_s16le", 16000, 1, "1", tools.version(), tools.version(probe=True))
+    spec = wav_spec(tools, "1", 16000)
     params = {
         "provider": "dashscope",
         "model": "qwen3-asr-flash",
@@ -271,7 +271,7 @@ def test_generic_worker_never_dispatches_segment_source(db, client, flow, monkey
 
 def test_formal_asr_handoff_preserves_evidence_identity(db, client, flow, monkeypatch, tmp_path):
     tools = AudioTools()
-    spec = AudioSpec("wav", "pcm_s16le", 16000, 1, "1", tools.version(), tools.version(probe=True))
+    spec = wav_spec(tools, "1", 16000)
     params = {
         "provider": "dashscope",
         "model": "qwen3-asr-flash",

@@ -8,13 +8,13 @@ from dataclasses import asdict
 import dashscope
 import httpx
 import pytest
+from audio_helpers import wav_spec
 from test_audio_preparation import make_wav
 
 from app.evaluation.asr_contract import MODEL, SOURCE, VERSION, valid_parameters
 from app.evaluation.dashscope_asr import DashScopeASR
 from app.evaluation.worker import InputSnapshot, KnownFailure
 from app.media.audio_inspection import AudioTools
-from app.media.audio_normalization import AudioSpec
 from app.media.recording_store import RecordingStore
 from app.scoring.registry import PRODUCTION_REGISTRY
 
@@ -23,9 +23,7 @@ from app.scoring.registry import PRODUCTION_REGISTRY
 def setup(tmp_path, monkeypatch):
     monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key-not-real")
     tools = AudioTools()
-    spec = AudioSpec(
-        "wav", "pcm_s16le", 16000, 1, "asr-test-1", tools.version(), tools.version(probe=True)
-    )
+    spec = wav_spec(tools, "asr-test-1", 16000)
     p = {
         "model": MODEL,
         "region": "cn-beijing",
