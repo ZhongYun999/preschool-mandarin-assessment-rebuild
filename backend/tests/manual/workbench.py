@@ -29,6 +29,7 @@ from app.api.auth import router as authentication
 from app.api.db import get_auth_db
 from app.api.teacher_api import get_audio_store, get_db
 from app.api.teacher_assessment import issue_access_token
+from app.api.teacher_assessment import router as teacher_assessment
 from app.api.teacher_auth import require_admin
 from app.api.teacher_llm_provider import router as llm_provider
 from app.evaluation import iflytek_ise as ise
@@ -309,6 +310,7 @@ def create_app(
     app.dependency_overrides[get_recording_store] = lambda: store
     app.include_router(authentication)
     app.include_router(llm_provider)
+    app.include_router(teacher_assessment)
     app.include_router(assessments)
     app.include_router(operations)
     app.include_router(recordings)

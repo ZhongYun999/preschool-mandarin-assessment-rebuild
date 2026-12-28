@@ -73,6 +73,13 @@ def test_workbench_separates_auth_and_business_sessions(db, tmp_path, monkeypatc
         )
         assert response.status_code == 200, response.text
         assert client.get("/teacher/llm-provider").json()["provider"] == "deepseek"
+        policy = client.put(
+            "/teacher/assessment/speaking-policy", json={"minimum_duration_seconds": 1.0}
+        )
+        assert policy.status_code == 200
+        assert client.get("/teacher/assessment/speaking-policy").json()[
+            "minimum_duration_seconds"
+        ] == 1.0
 
 
 @pytest.mark.db_isolated
