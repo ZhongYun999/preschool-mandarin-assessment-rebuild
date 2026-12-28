@@ -24,7 +24,12 @@ from app.task_types.speaking import (
     replay_target,
 )
 from app.task_types.speaking_asr import SpeakingASR
-from app.task_types.speaking_guidance import GuidanceAudio, SpeakingHelpRequest, active_help
+from app.task_types.speaking_guidance import (
+    GuidanceAudio,
+    SpeakingHelpRequest,
+    active_help,
+    delivery_void_reason,
+)
 from app.taskbank.models import TaskRevision
 
 router = APIRouter(prefix="/assessment")
@@ -255,6 +260,7 @@ def session_state(
                     replay_retry_ids.append(original.playback_id)
                 except ValueError:
                     pass
+        void_reason = None
         actions = []
         if owner.status == "IN_PROGRESS":
             if attempt is None:
@@ -282,15 +288,30 @@ def session_state(
                     actions = ["REDO_ATTEMPT"]
                     if help_request.status in ("FAILED", "UNKNOWN"):
                         actions.extend(["RETRY_HELP", "VOID_HELP"])
-                    if audio and audio.status in ("FAILED", "UNKNOWN"):
-                        actions.extend(["RETRY_GUIDANCE_TTS", "VOID_HELP"])
-                    if audio and audio.status == "READY":
+                    elif help_request.status == "READY" and audio:
                         if any(p.status == "STARTED" for p in guidance_playbacks):
                             actions.append("FINISH_PLAYBACK")
-                        elif guidance_playbacks:
-                            actions.extend(["RETRY_GUIDANCE_PLAYBACK", "VOID_HELP"])
-                        else:
-                            actions.append("START_GUIDANCE_PLAYBACK")
+                        elif not playback_in_progress:
+                            void_reason = delivery_void_reason(
+                                audio,
+                                store,
+                                playback_failed=any(
+                                    p.status == "FAILED" for p in guidance_playbacks
+                                ),
+                            )
+                            if audio.status in ("FAILED", "UNKNOWN"):
+                                actions.append("RETRY_GUIDANCE_TTS")
+                            elif (
+                                audio.status == "READY"
+                                and void_reason != "GUIDANCE_AUDIO_UNAVAILABLE"
+                            ):
+                                actions.append(
+                                    "RETRY_GUIDANCE_PLAYBACK"
+                                    if guidance_playbacks
+                                    else "START_GUIDANCE_PLAYBACK"
+                                )
+                            if void_reason:
+                                actions.append("VOID_HELP")
                 elif recording_in_progress:
                     actions = ["UPLOAD_RECORDING", "CANCEL_RECORDING", "REDO_ATTEMPT"]
                 elif (
@@ -410,7 +431,7 @@ def session_state(
                         "error_code": audio.error_code,
                         "attempts": audio.attempts,
                         "audio_url": f"/assessment/sessions/{session_id}/tasks/{task.session_task_id}/guidance-audio/{audio.audio_id}"
-                        if audio.status == "READY"
+                        if audio.status == "READY" and void_reason != "GUIDANCE_AUDIO_UNAVAILABLE"
                         else None,
                         "playbacks": [
                             {

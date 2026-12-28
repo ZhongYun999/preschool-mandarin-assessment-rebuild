@@ -17,10 +17,13 @@ def test_guidance_failure_retry_completion_and_next_help(db, client, flow):
     root, base, headers, aid = ready(client, flow)
     help_id = UUID(help_request(client, base, headers, aid).json()["help_request_id"])
     assert execute(db, claim(db, help_id, prompt="prompt", contract=CONTRACT), FakeGuidance())
-    make_audio(db, help_id)
+    pending = client.get(root, headers=headers).json()["tasks"][0]
+    assert "VOID_HELP" not in pending["allowed_actions"]
+    store = make_audio(db, help_id)
     state = client.get(root, headers=headers).json()["tasks"][0]
     assert state["speaking"]["effective_help_count"] == 0
     assert "START_GUIDANCE_PLAYBACK" in state["allowed_actions"]
+    assert "VOID_HELP" not in state["allowed_actions"]
     payload = {
         "attempt_id": aid,
         "request_id": "guidance-1",
@@ -30,6 +33,14 @@ def test_guidance_failure_retry_completion_and_next_help(db, client, flow):
     started = client.post(base + "/playbacks", headers=headers, json=payload)
     assert started.status_code == 200
     first = started.json()
+    actions = client.get(root, headers=headers).json()["tasks"][0]["allowed_actions"]
+    assert "FINISH_PLAYBACK" in actions and "VOID_HELP" not in actions
+    assert (
+        client.post(
+            base + f"/help-requests/{help_id}/void", headers=headers, json={"attempt_id": aid}
+        ).status_code
+        == 409
+    )
     assert client.get(first["audio_url"], headers=headers).status_code == 200
     assert (
         client.get(root, headers=headers).json()["tasks"][0]["speaking"]["effective_help_count"]
@@ -43,6 +54,16 @@ def test_guidance_failure_retry_completion_and_next_help(db, client, flow):
         ).status_code
         == 200
     )
+    from app.task_types.speaking_guidance import GuidanceAudio
+
+    with Session(db) as session:
+        path = store.root / session.get(GuidanceAudio, UUID(first["guidance_audio_id"])).storage_ref
+    original = path.read_bytes()
+    path.unlink()
+    assert_unavailable(client, root, headers)
+    path.write_bytes(original)
+    actions = client.get(root, headers=headers).json()["tasks"][0]["allowed_actions"]
+    assert {"RETRY_GUIDANCE_PLAYBACK", "VOID_HELP"} <= set(actions)
     retry = client.post(
         base + "/playbacks",
         headers=headers,
@@ -507,6 +528,16 @@ def test_duplicate_completion_requests_are_serialized(db, client, flow):
     )
 
 
+def assert_unavailable(client, root, headers):
+    state = client.get(root, headers=headers).json()["tasks"][0]
+    assert client.get(root, headers=headers).json()["tasks"][0] == state
+    assert "VOID_HELP" in state["allowed_actions"]
+    assert not {"START_GUIDANCE_PLAYBACK", "RETRY_GUIDANCE_PLAYBACK"}.intersection(
+        state["allowed_actions"]
+    )
+    assert state["speaking"]["guidance_audio"]["audio_url"] is None
+
+
 @pytest.mark.parametrize("damage", ["missing", "corrupt"])
 def test_unavailable_ready_resource_can_be_abandoned(db, client, flow, damage):
     from sqlalchemy import select
@@ -528,10 +559,34 @@ def test_unavailable_ready_resource_can_be_abandoned(db, client, flow, damage):
         before = (audio.audio_id, audio.content_sha256, audio.config, audio.history)
         help_row = session.get(SpeakingHelpRequest, help_id)
         frontier = help_row.input_frontier
+    healthy = client.get(root, headers=headers).json()["tasks"][0]
+    assert "START_GUIDANCE_PLAYBACK" in healthy["allowed_actions"]
+    original = path.read_bytes()
     if damage == "missing":
         path.unlink()
     else:
         path.write_bytes(b"corrupt")
+    damaged = path.read_bytes() if path.exists() else None
+    assert (
+        client.post(
+            base + "/playbacks",
+            headers=headers,
+            json={
+                "attempt_id": aid,
+                "kind": "GUIDANCE",
+                "request_id": "stale",
+                "help_request_id": str(help_id),
+            },
+        ).status_code
+        == 409
+    )
+    assert_unavailable(client, root, headers)
+    path.write_bytes(original)
+    assert client.post(void_url, headers=headers, json={"attempt_id": aid}).status_code == 409
+    if damaged is None:
+        path.unlink()
+    else:
+        path.write_bytes(damaged)
     response = client.post(void_url, headers=headers, json={"attempt_id": aid})
     assert response.status_code == 200 and response.json()["status"] == "VOIDED"
     with Session(db) as session:
@@ -553,6 +608,8 @@ def test_unavailable_ready_resource_can_be_abandoned(db, client, flow, damage):
     assert (
         "START_RECORDING" in state["allowed_actions"] and "REQUEST_HELP" in state["allowed_actions"]
     )
+    assert "START_USER_REPLAY" in state["allowed_actions"]
+    assert state["speaking"]["replay_target"]["source"] == "INITIAL_PROMPT"
     recording = client.post(
         base + "/recordings", headers=headers, json={"attempt_id": aid, "request_id": "after-void"}
     )
@@ -629,7 +686,10 @@ def test_unavailable_saved_resource_can_be_abandoned(db, client, flow):
         path = store.root / audio.storage_ref
     url = base + "/help-requests/" + str(help_id) + "/void"
     assert client.post(url, headers=headers, json={"attempt_id": aid}).status_code == 409
+    actions = client.get(root, headers=headers).json()["tasks"][0]["allowed_actions"]
+    assert "VOID_HELP" not in actions and "START_GUIDANCE_PLAYBACK" not in actions
     path.unlink()
+    assert_unavailable(client, root, headers)
     assert run_audio(db, audio_id, store, synth, config) == "invalid_resource"
     assert synth.calls == 1
     assert client.post(url, headers=headers, json={"attempt_id": aid}).status_code == 200
@@ -743,6 +803,9 @@ def test_unavailable_delivered_audio_does_not_rewrite_history(db, client, flow):
         )
         path = app.dependency_overrides[get_audio_store]().root / audio.storage_ref
     path.unlink()
+    assert (
+        "VOID_HELP" not in client.get(root, headers=headers).json()["tasks"][0]["allowed_actions"]
+    )
     response = client.post(
         base + "/help-requests/" + str(help_id) + "/void", headers=headers, json={"attempt_id": aid}
     )
