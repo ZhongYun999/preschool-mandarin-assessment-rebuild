@@ -21,7 +21,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.database import Base
 from app.media.recording import recording_busy
 from app.sessions.assessment_session import _identity
-from app.sessions.submission import _busy, _completed
+from app.sessions.submission import playback_facts
 from app.task_types.speaking import SpeakingSegment, current
 from app.task_types.speaking_asr import SpeakingASR
 
@@ -146,9 +146,7 @@ def request_help(db, *, session_id, session_task_id, attempt_id, request_id):
     if previous is not None:
         return previous
     if (
-        (revision.guide_text and not _completed(db, attempt_id, "GUIDE"))
-        or not _completed(db, attempt_id, "INITIAL_PROMPT")
-        or _busy(db, attempt_id)
+        not playback_facts(db, attempt_id, revision.guide_text).answer_ready
         or recording_busy(db, attempt_id)
         or active_help(db, attempt_id) is not None
     ):

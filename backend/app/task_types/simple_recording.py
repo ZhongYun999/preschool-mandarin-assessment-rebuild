@@ -12,11 +12,11 @@ from app.sessions.submission import (
     Submission,
     _accept_submission,
     _busy,
-    _completed,
     _locked,
     _open,
     _revision,
     effective_replay_ids,
+    playback_facts,
 )
 
 
@@ -27,6 +27,12 @@ def _current(db, session_id, task_id, attempt_id):
     if revision.task_type not in ("repetition", "qa"):
         raise ValueError("Unsupported task type")
     return task, attempt, revision
+
+
+def _ready(db, attempt_id, revision):
+    return playback_facts(db, attempt_id, revision.guide_text).answer_ready and not recording_busy(
+        db, attempt_id
+    )
 
 
 def start_recording(
@@ -41,12 +47,7 @@ def start_recording(
     )
     if previous is not None:
         return previous
-    if (
-        (revision.guide_text and not _completed(db, attempt_id, "GUIDE"))
-        or not _completed(db, attempt_id, "INITIAL_PROMPT")
-        or _busy(db, attempt_id)
-        or recording_busy(db, attempt_id)
-    ):
+    if not _ready(db, attempt_id, revision):
         raise ValueError("Recording is not allowed in this stage")
     row = Recording(
         recording_id=uuid4(), attempt_id=attempt_id, request_id=request_id, status="STARTED"
@@ -143,12 +144,7 @@ def submit_recording(
     if db.get(AssessmentSession, session_id).status != "IN_PROGRESS":
         raise ValueError("Session is not in progress")
     _open(task, attempt)
-    if (
-        (revision.guide_text and not _completed(db, attempt_id, "GUIDE"))
-        or not _completed(db, attempt_id, "INITIAL_PROMPT")
-        or _busy(db, attempt_id)
-        or recording_busy(db, attempt_id)
-    ):
+    if not _ready(db, attempt_id, revision):
         raise ValueError("Input is not ready")
     recording = _recording(db, attempt_id, recording_id)
     if recording.status != "SAVED":

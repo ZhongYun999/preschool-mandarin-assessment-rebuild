@@ -33,8 +33,8 @@ from app.sessions.submission import (
     Submission,
     finish_playback,
     start_playback,
-    submit_instruction,
 )
+from app.task_types.instruction import submit_instruction
 
 
 @pytest.fixture

@@ -571,6 +571,63 @@ def test_qa_independent_evaluation_sources(db, client, qa_flow, failure):
         assert f["plugin"].calls == ["task", "task", "paper"]
 
 
+@pytest.mark.parametrize(("index", "kind"), [(0, "qa"), (1, "repetition")])
+def test_mixed_recording_actions_follow_playback_and_recording_ownership(
+    client, qa_flow, index, kind
+):
+    f = qa_flow(mixed=True)
+    headers = f["headers"]
+
+    def actions(index):
+        state = client.get(f["root"], headers=headers).json()["tasks"][index]
+        return set(state["allowed_actions"])
+
+    url = base(f, index)
+    aid = client.post(url + "/attempt", headers=headers).json()["attempt_id"]
+    assert record(client, f, aid, index).status_code == 409
+
+    def play(kind, retry=None):
+        body = {"attempt_id": aid, "request_id": str(uuid4()), "kind": kind}
+        if retry:
+            body["retry_of_id"] = retry
+        return client.post(url + "/playbacks", headers=headers, json=body)
+
+    def finish(pid, completed):
+        response = client.post(
+            url + f"/playbacks/{pid}/finish",
+            headers=headers,
+            json={"attempt_id": aid, "completed": completed},
+        )
+        assert response.status_code == 200
+
+    if index:
+        assert actions(index) == {"START_GUIDE", "REDO_ATTEMPT"}
+        finish(play("GUIDE").json()["playback_id"], True)
+    assert actions(index) == {"START_INITIAL_PROMPT", "REDO_ATTEMPT"}
+    first = play("INITIAL_PROMPT").json()["playback_id"]
+    assert actions(index) == {"FINISH_PLAYBACK", "REDO_ATTEMPT"}
+    finish(first, False)
+    assert actions(index) == {"RETRY_PLAYBACK", "START_INITIAL_PROMPT", "REDO_ATTEMPT"}
+    assert record(client, f, aid, index).status_code == 409
+    finish(play("TECHNICAL_RETRY", first).json()["playback_id"], True)
+    ready = {"START_RECORDING", "START_USER_REPLAY", "REDO_ATTEMPT"}
+    assert actions(index) == ready
+    rid = record(client, f, aid, index).json()["recording_id"]
+    assert actions(index) == {"UPLOAD_RECORDING", "CANCEL_RECORDING", "REDO_ATTEMPT"}
+    assert play("USER_REPLAY").status_code == 409
+    assert upload(client, f, aid, rid, index=index).status_code == 200
+    ready.add("SUBMIT_QA" if kind == "qa" else "SUBMIT_REPETITION")
+    assert actions(index) == ready
+    replay = play("USER_REPLAY").json()["playback_id"]
+    assert submit(client, f, aid, rid, index, task_type=kind).status_code == 409
+    finish(replay, False)
+    assert actions(index) == ready | {"RETRY_PLAYBACK"}
+    finish(play("TECHNICAL_RETRY", replay).json()["playback_id"], True)
+    assert actions(index) == ready
+    assert submit(client, f, aid, rid, index, task_type=kind).status_code == 200
+    assert actions(index) == {"REDO_ATTEMPT"}
+
+
 def test_mixed_qa_and_repetition_freeze_distinct_submissions(db, client, qa_flow):
     from app.sessions.close_manifest import CloseManifestEntry
 
