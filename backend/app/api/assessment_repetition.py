@@ -31,7 +31,12 @@ from app.task_types.repetition import submit_repetition
 from app.task_types.simple_recording import cancel_recording, save_recording, start_recording
 from app.task_types.speaking import SpeakingSegment
 from app.task_types.speaking_asr import SpeakingASR
-from app.task_types.speaking_guidance import GuidanceAudio, SpeakingHelpRequest, request_help
+from app.task_types.speaking_guidance import (
+    GuidanceAudio,
+    SpeakingHelpRequest,
+    delivery_void_reason,
+    request_help,
+)
 
 router = APIRouter(prefix="/assessment/sessions/{session_id}/tasks/{task_id}")
 read_auth = Depends(require_read_session_access)
@@ -196,16 +201,6 @@ def void_help(
                     .where(GuidanceAudio.help_request_id == help_id)
                     .with_for_update()
                 )
-                playback = (
-                    db.scalar(
-                        select(Playback)
-                        .where(Playback.guidance_audio_id == audio.audio_id)
-                        .order_by(Playback.playback_id)
-                        .limit(1)
-                    )
-                    if audio
-                    else None
-                )
                 if audio is None or audio.attempt_id != body.attempt_id:
                     raise ValueError("Guidance audio not available")
                 if (
@@ -219,25 +214,19 @@ def void_help(
                     raise ValueError("Playback in progress")
                 if audio.status == "UNKNOWN" and not body.accept_unknown:
                     raise ValueError("Unknown external outcome requires explicit acknowledgment")
-                resource_unavailable = False
-                if audio.status in ("READY", "SAVED"):
-                    try:
-                        store.read(audio.storage_ref, audio.content_sha256)
-                    except (ValueError, OSError):
-                        resource_unavailable = True
-                if (
-                    audio.status not in ("FAILED", "UNKNOWN")
-                    and not resource_unavailable
-                    and not (
-                        audio.status == "READY"
-                        and playback is not None
-                        and playback.status == "FAILED"
+                failed_playback = db.scalar(
+                    select(Playback.playback_id)
+                    .where(
+                        Playback.guidance_audio_id == audio.audio_id, Playback.status == "FAILED"
                     )
-                ):
-                    raise ValueError("Guidance delivery cannot be voided")
-                row.error_code = (
-                    "GUIDANCE_AUDIO_UNAVAILABLE" if resource_unavailable else "DELIVERY_FAILED"
+                    .limit(1)
                 )
+                reason = delivery_void_reason(
+                    audio, store, playback_failed=failed_playback is not None
+                )
+                if reason is None:
+                    raise ValueError("Guidance delivery cannot be voided")
+                row.error_code = reason
                 row.execution_history = [
                     *row.execution_history,
                     {"status": row.error_code, "audio_id": str(audio.audio_id)},

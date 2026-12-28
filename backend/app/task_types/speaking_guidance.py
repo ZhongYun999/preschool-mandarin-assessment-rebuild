@@ -110,6 +110,18 @@ class GuidanceAudio(Base):
     retry_expected_attempts: Mapped[int | None] = mapped_column(Integer)
 
 
+def delivery_void_reason(audio: GuidanceAudio, store, *, playback_failed: bool) -> str | None:
+    """Check the current undelivered guidance after excluding active playback."""
+    if audio.status in ("READY", "SAVED"):
+        try:
+            store.read(audio.storage_ref, audio.content_sha256)
+        except (ValueError, OSError):
+            return "GUIDANCE_AUDIO_UNAVAILABLE"
+    if audio.status in ("FAILED", "UNKNOWN") or (audio.status == "READY" and playback_failed):
+        return "DELIVERY_FAILED"
+    return None
+
+
 def active_help(db, attempt_id):
     return db.scalar(
         select(SpeakingHelpRequest)
