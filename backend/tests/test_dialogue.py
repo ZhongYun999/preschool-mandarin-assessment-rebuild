@@ -423,3 +423,53 @@ def test_all_silent_rounds_remain_eligible_without_fabricated_transcripts():
     assert manifest.completed_rounds == 2
     assert all(t.answer.recognition.transcript is None for t in manifest.turns)
     assert len({t.answer.recognition.evidence_id for t in manifest.turns}) == 2
+
+
+@pytest.mark.parametrize("successful", [True, False])
+@pytest.mark.parametrize("historical", [False, True])
+def test_restore_requires_initial_before_any_replay(successful, historical):
+    replay = play(deliver(play(start())), replay=True)
+    state = deliver(replay) if successful else fail(replay)
+    if historical:
+        advance = recognize(save(stop(record(state))))
+        state = handler(advance).generated(advance.operation, NEXT)
+    broken = replace(state.turns[0], initial=None)
+    with pytest.raises(ValueError):
+        replace(state, turns=(broken, *state.turns[1:]))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"attempt_id": uuid4()},
+        {"turn_id": uuid4()},
+        {"step": Step.PLAY},
+        {"error": None},
+        {"error": " "},
+    ],
+)
+@pytest.mark.parametrize("historical", [False, True])
+def test_restore_checks_failed_replay_owner_and_failure(change, historical):
+    state = fail(play(deliver(play(start())), replay=True))
+    failed = state.current.failed_replays[0]
+    if historical:
+        advance = recognize(save(stop(record(state))))
+        state = handler(advance).generated(advance.operation, NEXT)
+    broken = replace(state.turns[0], failed_replays=(replace(failed, **change),))
+    with pytest.raises(ValueError):
+        replace(state, turns=(broken, *state.turns[1:]))
+
+
+def test_restored_retry_success_keeps_history_and_counts_once():
+    state = fail(play(deliver(play(start())), replay=True))
+    restored = replace(state)
+    failed = restored.current.failed_replays[0]
+    assert "retry_replay" in handler(restored).allowed_actions
+    retrying = handler(restored).retry_replay(failed)
+    done = replace(deliver(retrying))
+    assert "retry_replay" not in handler(done).allowed_actions
+    assert handler(done).delivered(retrying.operation) is done
+    advance = recognize(save(stop(record(done))))
+    second = replace(handler(advance).generated(advance.operation, NEXT))
+    assert second.turns[0].failed_replays == (failed,)
+    assert second.replay_count == 1

@@ -169,6 +169,18 @@ class Dialogue:
         delivered = [d.playback_id for t in self.turns for d in (t.initial, *t.replays) if d]
         if len(set(delivered)) != len(delivered):
             raise ValueError("Duplicate playback receipt")
+        for turn in self.turns:
+            if turn.initial is None and (turn.replays or turn.failed_replays):
+                raise ValueError("Replay without initial delivery")
+            for failed in turn.failed_replays:
+                if (
+                    failed.attempt_id != self.attempt_id
+                    or failed.turn_id != turn.turn_id
+                    or failed.step != Step.REPLAY
+                    or not isinstance(failed.error, str)
+                    or not failed.error.strip()
+                ):
+                    raise ValueError("Invalid failed replay")
         for previous, following in pairwise(self.turns):
             edge = following.advance
             if (
