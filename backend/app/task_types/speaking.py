@@ -1,6 +1,5 @@
 """Speaking checkpoint A facts and recording operations."""
 
-import hashlib
 import math
 from uuid import UUID, uuid4
 
@@ -9,10 +8,21 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.database import Base
 from app.media.recording import Recording, recording_busy
-from app.sessions.assessment_session import _identity
-from app.sessions.submission import _busy, _locked, _open, _revision, playback_facts
+from app.papers.paper import PaperEntry
+from app.sessions.assessment_session import AssessmentSession, _identity
+from app.sessions.submission import (
+    Submission,
+    _accept_submission,
+    _busy,
+    _locked,
+    _open,
+    _revision,
+    completed_replays,
+    playback_facts,
+)
 from app.task_types.simple_recording import _recording
 from app.task_types.speaking_asr import SpeakingASR
+from app.task_types.speaking_guidance import GuidanceAudio, SpeakingHelpRequest, active_help
 
 
 class SpeakingSegment(Base):
@@ -47,10 +57,10 @@ class SpeakingPolicy(Base):
     revision: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
-def finish_qualification(db, task, attempt, revision, store, *, lock_policy=False):
+def finish_qualification(
+    db, task, attempt, store, *, facts, recordings, help_request, lock_policy=False
+):
     """Read the same submission facts for projection and locked submission."""
-    from app.sessions.assessment_session import AssessmentSession
-    from app.task_types.speaking_guidance import active_help
 
     query = select(SpeakingPolicy).where(SpeakingPolicy.policy_id == 1)
     if lock_policy:
@@ -67,7 +77,6 @@ def finish_qualification(db, task, attempt, revision, store, *, lock_policy=Fals
     minimum = policy.minimum_duration_seconds if policy else None
     minimum_met = bool(policy and total >= minimum)
     reason = None
-    facts = playback_facts(db, attempt.attempt_id, revision.guide_text)
     owner = db.get(AssessmentSession, task.session_id)
     if not policy or not math.isfinite(minimum) or minimum <= 0:
         reason = "SPEAKING_POLICY_UNAVAILABLE"
@@ -79,20 +88,19 @@ def finish_qualification(db, task, attempt, revision, store, *, lock_policy=Fals
         reason = "ATTEMPT_NOT_OPEN"
     elif not facts.guide_complete or not facts.initial_complete:
         reason = "INITIAL_DELIVERY_INCOMPLETE"
-    elif (
-        recording_busy(db, attempt.attempt_id)
-        or facts.busy
-        or active_help(db, attempt.attempt_id) is not None
-    ):
+    elif any(r.status == "STARTED" for r in recordings) or facts.busy or help_request is not None:
         reason = "OPERATION_IN_PROGRESS"
     elif not minimum_met:
         reason = "MINIMUM_DURATION_NOT_MET"
+    saved = {r.recording_id: r for r in recordings}
+    recognition_by_segment = {
+        r.segment_id: r
+        for r in db.scalars(select(SpeakingASR).where(SpeakingASR.attempt_id == attempt.attempt_id))
+    }
     manifest = []
     for segment in segments:
-        recording = db.get(Recording, segment.recording_id)
-        recognition = db.scalar(
-            select(SpeakingASR).where(SpeakingASR.segment_id == segment.segment_id)
-        )
+        recording = saved.get(segment.recording_id)
+        recognition = recognition_by_segment.get(segment.segment_id)
         if (
             recording is None
             or recording.attempt_id != attempt.attempt_id
@@ -128,6 +136,8 @@ def finish_qualification(db, task, attempt, revision, store, *, lock_policy=Fals
             }
         )
     return {
+        "segment_rows": segments,
+        "recognition": recognition_by_segment,
         "policy": policy,
         "total": total,
         "minimum": minimum,
@@ -139,14 +149,6 @@ def finish_qualification(db, task, attempt, revision, store, *, lock_policy=Fals
 
 
 def submit_speaking(db, *, session_id, session_task_id, attempt_id, finish_request_id, store):
-    from app.papers.paper import PaperEntry
-    from app.sessions.submission import (
-        Playback,
-        Submission,
-        _accept_submission,
-        effective_replay_ids,
-    )
-    from app.task_types.speaking_guidance import GuidanceAudio, SpeakingHelpRequest
 
     _identity(finish_request_id)
     task, attempt = _locked(db, session_id, session_task_id, attempt_id, allow_closed=True)
@@ -163,56 +165,50 @@ def submit_speaking(db, *, session_id, session_task_id, attempt_id, finish_reque
         if existing.attempt_id != attempt_id:
             raise ValueError("Submission request conflicts")
         return existing
-    qualification = finish_qualification(db, task, attempt, revision, store, lock_policy=True)
+    facts = playback_facts(db, attempt_id, revision.guide_text)
+    recordings = list(db.scalars(select(Recording).where(Recording.attempt_id == attempt_id)))
+    qualification = finish_qualification(
+        db,
+        task,
+        attempt,
+        store,
+        facts=facts,
+        recordings=recordings,
+        help_request=active_help(db, attempt_id),
+        lock_policy=True,
+    )
     if not qualification["eligible"]:
         raise ValueError(qualification["reason"])
-    delivered = list(
-        db.scalars(
-            select(SpeakingHelpRequest)
-            .where(
-                SpeakingHelpRequest.attempt_id == attempt_id,
-                SpeakingHelpRequest.status == "DELIVERED",
-                SpeakingHelpRequest.source == "child_requested",
-            )
-            .order_by(SpeakingHelpRequest.position)
+    delivered = db.execute(
+        select(SpeakingHelpRequest, GuidanceAudio)
+        .outerjoin(
+            GuidanceAudio, GuidanceAudio.help_request_id == SpeakingHelpRequest.help_request_id
         )
+        .where(
+            SpeakingHelpRequest.attempt_id == attempt_id,
+            SpeakingHelpRequest.status == "DELIVERED",
+            SpeakingHelpRequest.source == "child_requested",
+        )
+        .order_by(SpeakingHelpRequest.position)
     )
     help_facts = []
-    for item in delivered:
-        audio = db.scalar(
-            select(GuidanceAudio).where(
-                GuidanceAudio.help_request_id == item.help_request_id,
-                GuidanceAudio.attempt_id == attempt_id,
-            )
-        )
-        rows = (
-            list(
-                db.scalars(
-                    select(Playback).where(
-                        Playback.attempt_id == attempt_id,
-                        Playback.guidance_audio_id == audio.audio_id,
-                        Playback.status == "COMPLETED",
-                    )
-                )
-            )
-            if audio
-            else []
-        )
-        delivery = next(
-            (
-                p
-                for p in rows
-                if p.kind == "GUIDANCE"
-                or (
-                    p.kind == "TECHNICAL_RETRY"
-                    and (original := db.get(Playback, p.retry_of_id)) is not None
-                    and original.kind == "GUIDANCE"
-                    and original.status == "FAILED"
-                    and original.attempt_id == attempt_id
-                    and original.guidance_audio_id == audio.audio_id
-                )
-            ),
-            None,
+    by_id = {p.playback_id: p for p in facts.rows}
+    deliveries = {}
+    for row in facts.rows:
+        if row.status != "COMPLETED" or row.guidance_audio_id is None:
+            continue
+        original = by_id.get(row.retry_of_id)
+        if row.kind == "GUIDANCE" or (
+            row.kind == "TECHNICAL_RETRY"
+            and original
+            and original.kind == "GUIDANCE"
+            and original.status == "FAILED"
+            and original.guidance_audio_id == row.guidance_audio_id
+        ):
+            deliveries[row.guidance_audio_id] = row
+    for item, audio in delivered:
+        delivery = (
+            deliveries.get(audio.audio_id) if audio and audio.attempt_id == attempt_id else None
         )
         if delivery is None:
             raise ValueError("HELP_DELIVERY_EVIDENCE_UNAVAILABLE")
@@ -224,7 +220,7 @@ def submit_speaking(db, *, session_id, session_task_id, attempt_id, finish_reque
                 "delivery_playback_id": str(delivery.playback_id),
             }
         )
-    replay_ids = effective_replay_ids(db, attempt_id)
+    replay_ids = completed_replays(facts.rows)
     policy = qualification["policy"]
     entry = db.get(PaperEntry, task.paper_entry_id)
     return _accept_submission(
@@ -248,90 +244,24 @@ def submit_speaking(db, *, session_id, session_task_id, attempt_id, finish_reque
     )
 
 
-def replay_target(db, task, attempt_id):
-    """Derive the current replay target without falling back from a missing newer resource."""
-    from app.media.fixed_audio import FixedAudio
-    from app.task_types.speaking_guidance import GuidanceAudio, SpeakingHelpRequest
+def can_interact(facts, recording, help_request, pending_asr):
+    return facts.answer_ready and not recording and help_request is None and not pending_asr
 
-    help_row = db.scalar(
-        select(SpeakingHelpRequest)
+
+def input_allowed(db, attempt_id, facts):
+
+    pending = db.scalar(
+        select(SpeakingSegment.segment_id)
+        .outerjoin(SpeakingASR, SpeakingASR.segment_id == SpeakingSegment.segment_id)
         .where(
-            SpeakingHelpRequest.attempt_id == attempt_id, SpeakingHelpRequest.status == "DELIVERED"
+            SpeakingSegment.attempt_id == attempt_id,
+            SpeakingASR.status.is_(None) | (SpeakingASR.status != "READY"),
         )
-        .order_by(SpeakingHelpRequest.position.desc())
         .limit(1)
     )
-    if help_row is not None:
-        audio = db.scalar(
-            select(GuidanceAudio).where(
-                GuidanceAudio.help_request_id == help_row.help_request_id,
-                GuidanceAudio.attempt_id == attempt_id,
-            )
-        )
-        return "GUIDANCE", audio, help_row
-    audio = db.scalar(
-        select(FixedAudio).where(
-            FixedAudio.paper_entry_id == task.paper_entry_id, FixedAudio.role == "prompt"
-        )
+    return can_interact(
+        facts, recording_busy(db, attempt_id), active_help(db, attempt_id), pending is not None
     )
-    return "INITIAL_PROMPT", audio, None
-
-
-def replay_resource_available(audio, store):
-    if audio is None or audio.status != "READY":
-        return False
-    try:
-        store.read(audio.storage_ref, audio.content_sha256)
-    except (ValueError, OSError):
-        return False
-    return True
-
-
-def replay_allowed(db, attempt_id, revision):
-    from app.task_types.speaking_guidance import active_help
-
-    return not (
-        not playback_facts(db, attempt_id, revision.guide_text).answer_ready
-        or recording_busy(db, attempt_id)
-        or active_help(db, attempt_id) is not None
-        or db.scalar(
-            select(SpeakingSegment.segment_id)
-            .outerjoin(SpeakingASR, SpeakingASR.segment_id == SpeakingSegment.segment_id)
-            .where(
-                SpeakingSegment.attempt_id == attempt_id,
-                (SpeakingASR.status.is_(None) | (SpeakingASR.status != "READY")),
-            )
-            .limit(1)
-        )
-        is not None
-    )
-
-
-def replay_frozen_resource(db, task, attempt_id, playback, store):
-    from app.media.fixed_audio import FixedAudio
-    from app.task_types.speaking_guidance import GuidanceAudio, SpeakingHelpRequest
-
-    if playback.audio_id is not None:
-        audio = db.get(FixedAudio, playback.audio_id)
-        if audio is None or audio.paper_entry_id != task.paper_entry_id or audio.role != "prompt":
-            raise ValueError("Replay resource identity mismatch")
-    else:
-        audio = db.get(GuidanceAudio, playback.guidance_audio_id)
-        help_row = db.get(SpeakingHelpRequest, audio.help_request_id) if audio else None
-        if (
-            audio is None
-            or audio.attempt_id != attempt_id
-            or help_row is None
-            or help_row.attempt_id != attempt_id
-            or help_row.status != "DELIVERED"
-            or not help_row.guidance_text
-            or hashlib.sha256(help_row.guidance_text.encode("utf-8")).hexdigest()
-            != audio.text_sha256
-        ):
-            raise ValueError("Replay resource identity mismatch")
-    if not replay_resource_available(audio, store):
-        raise ValueError("Replay audio unavailable")
-    return audio
 
 
 def current(db, session_id, task_id, attempt_id):
@@ -344,7 +274,6 @@ def current(db, session_id, task_id, attempt_id):
 
 
 def start(db: Session, *, session_id, session_task_id, attempt_id, request_id):
-    from app.task_types.speaking_guidance import active_help
 
     _identity(request_id)
     revision = current(db, session_id, session_task_id, attempt_id)
@@ -355,21 +284,7 @@ def start(db: Session, *, session_id, session_task_id, attempt_id, request_id):
     )
     if previous is not None:
         return previous
-    if (
-        not playback_facts(db, attempt_id, revision.guide_text).answer_ready
-        or recording_busy(db, attempt_id)
-        or active_help(db, attempt_id) is not None
-        or db.scalar(
-            select(SpeakingSegment.segment_id)
-            .outerjoin(SpeakingASR, SpeakingASR.segment_id == SpeakingSegment.segment_id)
-            .where(
-                SpeakingSegment.attempt_id == attempt_id,
-                (SpeakingASR.status.is_(None) | (SpeakingASR.status != "READY")),
-            )
-            .limit(1)
-        )
-        is not None
-    ):
+    if not input_allowed(db, attempt_id, playback_facts(db, attempt_id, revision.guide_text)):
         raise ValueError("Recording is not allowed in this stage")
     row = Recording(
         recording_id=uuid4(), attempt_id=attempt_id, request_id=request_id, status="STARTED"

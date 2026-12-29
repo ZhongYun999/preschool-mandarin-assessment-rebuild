@@ -1,4 +1,4 @@
-"""Session-authorized simple recording and submission endpoints."""
+"""Session-authorized recording, recovery and submission endpoints."""
 
 import hashlib
 import os
@@ -24,19 +24,11 @@ from app.media.fixed_audio import AudioStore
 from app.media.recording import Recording
 from app.media.recording_store import RecordingStore
 from app.sessions.assessment_session import AssessmentSession, Attempt
-from app.sessions.submission import Playback
-from app.task_types import speaking
+from app.task_types import speaking, speaking_recovery
+from app.task_types.dispatch import RECORDINGS, recording_actions
 from app.task_types.qa import submit_qa
 from app.task_types.repetition import submit_repetition
-from app.task_types.simple_recording import cancel_recording, save_recording, start_recording
-from app.task_types.speaking import SpeakingSegment
-from app.task_types.speaking_asr import SpeakingASR
-from app.task_types.speaking_guidance import (
-    GuidanceAudio,
-    SpeakingHelpRequest,
-    delivery_void_reason,
-    request_help,
-)
+from app.task_types.speaking_guidance import request_help
 
 router = APIRouter(prefix="/assessment/sessions/{session_id}/tasks/{task_id}")
 read_auth = Depends(require_read_session_access)
@@ -138,29 +130,8 @@ def retry_help(
         confirm_write_access(db, session_id, _auth)
         task_row(db, session_id, task_id)
         try:
-            speaking.current(db, session_id, task_id, body.attempt_id)
-            row = db.scalar(
-                select(SpeakingHelpRequest)
-                .where(
-                    SpeakingHelpRequest.help_request_id == help_id,
-                    SpeakingHelpRequest.attempt_id == body.attempt_id,
-                )
-                .with_for_update()
-            )
-            if row is None:
-                raise ValueError("Help request not found")
-            if row.retry_request_id == body.request_id:
-                if row.retry_expected_attempts != body.expected_attempts:
-                    raise ValueError("Retry request conflicts")
-                return {"help_request_id": row.help_request_id, "status": row.status}
-            if row.attempts != body.expected_attempts or row.status not in ("FAILED", "UNKNOWN"):
-                raise ValueError("Help request cannot be retried")
-            if row.status == "UNKNOWN" and not body.accept_unknown:
-                raise ValueError("Unknown external outcome requires explicit acknowledgment")
-            row.status, row.error_code = "WAITING", None
-            row.retry_request_id, row.retry_expected_attempts = (
-                body.request_id,
-                body.expected_attempts,
+            row = speaking_recovery.retry_help(
+                db, session_id, task_id, help_id, **body.model_dump()
             )
             return {"help_request_id": row.help_request_id, "status": row.status}
         except ValueError as exc:
@@ -182,60 +153,9 @@ def void_help(
         confirm_write_access(db, session_id, _auth)
         task_row(db, session_id, task_id)
         try:
-            speaking.current(db, session_id, task_id, body.attempt_id)
-            row = db.scalar(
-                select(SpeakingHelpRequest)
-                .where(
-                    SpeakingHelpRequest.help_request_id == help_id,
-                    SpeakingHelpRequest.attempt_id == body.attempt_id,
-                )
-                .with_for_update()
+            row = speaking_recovery.void_help(
+                db, session_id, task_id, help_id, **body.model_dump(), store=store
             )
-            if row is None:
-                raise ValueError("Help request not found")
-            if row.status == "VOIDED":
-                return {"help_request_id": row.help_request_id, "status": row.status}
-            if row.status == "READY":
-                audio = db.scalar(
-                    select(GuidanceAudio)
-                    .where(GuidanceAudio.help_request_id == help_id)
-                    .with_for_update()
-                )
-                if audio is None or audio.attempt_id != body.attempt_id:
-                    raise ValueError("Guidance audio not available")
-                if (
-                    db.scalar(
-                        select(Playback.playback_id).where(
-                            Playback.attempt_id == body.attempt_id, Playback.status == "STARTED"
-                        )
-                    )
-                    is not None
-                ):
-                    raise ValueError("Playback in progress")
-                if audio.status == "UNKNOWN" and not body.accept_unknown:
-                    raise ValueError("Unknown external outcome requires explicit acknowledgment")
-                failed_playback = db.scalar(
-                    select(Playback.playback_id)
-                    .where(
-                        Playback.guidance_audio_id == audio.audio_id, Playback.status == "FAILED"
-                    )
-                    .limit(1)
-                )
-                reason = delivery_void_reason(
-                    audio, store, playback_failed=failed_playback is not None
-                )
-                if reason is None:
-                    raise ValueError("Guidance delivery cannot be voided")
-                row.error_code = reason
-                row.execution_history = [
-                    *row.execution_history,
-                    {"status": row.error_code, "audio_id": str(audio.audio_id)},
-                ]
-            elif row.status not in ("FAILED", "UNKNOWN"):
-                raise ValueError("Help request cannot be voided")
-            if row.status == "UNKNOWN" and not body.accept_unknown:
-                raise ValueError("Unknown external outcome requires explicit acknowledgment")
-            row.status = "VOIDED"
             return {"help_request_id": row.help_request_id, "status": row.status}
         except ValueError as exc:
             conflict(exc)
@@ -254,39 +174,10 @@ def retry_guidance_audio(
         db.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
         confirm_write_access(db, session_id, _auth)
         try:
-            speaking.current(db, session_id, task_id, body.attempt_id)
-            help_row = db.scalar(
-                select(SpeakingHelpRequest)
-                .where(
-                    SpeakingHelpRequest.help_request_id == help_id,
-                    SpeakingHelpRequest.attempt_id == body.attempt_id,
-                )
-                .with_for_update()
+            row = speaking_recovery.retry_guidance_audio(
+                db, session_id, task_id, help_id, **body.model_dump()
             )
-            audio = db.scalar(
-                select(GuidanceAudio)
-                .where(GuidanceAudio.help_request_id == help_id)
-                .with_for_update()
-            )
-            if help_row is None or help_row.status != "READY" or audio is None:
-                raise ValueError("Guidance audio not available")
-            if audio.retry_request_id == body.request_id:
-                if audio.retry_expected_attempts != body.expected_attempts:
-                    raise ValueError("Retry request conflicts")
-                return {"audio_id": audio.audio_id, "status": audio.status}
-            if (
-                audio.status not in ("FAILED", "UNKNOWN")
-                or audio.attempts != body.expected_attempts
-            ):
-                raise ValueError("Guidance audio cannot be retried")
-            if audio.status == "UNKNOWN" and not body.accept_unknown:
-                raise ValueError("Unknown external outcome requires explicit acknowledgment")
-            audio.status, audio.error_code = "WAITING", None
-            audio.retry_request_id, audio.retry_expected_attempts = (
-                body.request_id,
-                body.expected_attempts,
-            )
-            return {"audio_id": audio.audio_id, "status": audio.status}
+            return {"audio_id": row.audio_id, "status": row.status}
         except ValueError as exc:
             conflict(exc)
 
@@ -305,32 +196,10 @@ def retry_asr(
         confirm_write_access(db, session_id, _auth)
         task_row(db, session_id, task_id)
         try:
-            speaking.current(db, session_id, task_id, body.attempt_id)
-            job = db.scalar(
-                select(SpeakingASR)
-                .join(SpeakingSegment)
-                .where(
-                    SpeakingSegment.segment_id == segment_id,
-                    SpeakingSegment.attempt_id == body.attempt_id,
-                )
-                .with_for_update()
+            row = speaking_recovery.retry_asr(
+                db, session_id, task_id, segment_id, **body.model_dump()
             )
-            if job is None:
-                raise ValueError("Recognition operation not found")
-            if job.retry_request_id == body.request_id:
-                if job.retry_expected_attempts != body.expected_attempts:
-                    raise ValueError("Retry request conflicts")
-                return {"operation_id": job.operation_id, "status": job.status}
-            if job.attempts != body.expected_attempts or job.status not in ("FAILED", "UNKNOWN"):
-                raise ValueError("Recognition is not available for retry")
-            if job.status == "UNKNOWN" and not body.accept_unknown:
-                raise ValueError("Unknown external outcome requires explicit acknowledgment")
-            job.status, job.error_code = "WAITING", None
-            job.retry_request_id, job.retry_expected_attempts = (
-                body.request_id,
-                body.expected_attempts,
-            )
-            return {"operation_id": job.operation_id, "status": job.status}
+            return {"operation_id": row.operation_id, "status": row.status}
         except ValueError as exc:
             conflict(exc)
 
@@ -361,7 +230,7 @@ def begin_recording(
         confirm_write_access(db, session_id, _auth)
         _, _, revision = task_row(db, session_id, task_id)
         try:
-            action = speaking.start if revision.task_type == "speaking" else start_recording
+            action = recording_actions(revision.task_type).start
             row = action(db, session_id=session_id, session_task_id=task_id, **body.model_dump())
             return view(row, session_id, task_id)
         except ValueError as exc:
@@ -382,7 +251,7 @@ def cancel(
         confirm_write_access(db, session_id, _auth)
         _, _, revision = task_row(db, session_id, task_id)
         try:
-            action = speaking.cancel if revision.task_type == "speaking" else cancel_recording
+            action = recording_actions(revision.task_type).cancel
             row = action(
                 db,
                 session_id=session_id,
@@ -403,7 +272,7 @@ def _preflight_upload(db, session_id, task_id, attempt_id, recording_id):
         owner = db.get(AssessmentSession, session_id)
         if (
             owner.status != "IN_PROGRESS"
-            or revision.task_type not in ("repetition", "qa", "speaking")
+            or revision.task_type not in RECORDINGS
             or task.current_attempt_id != attempt_id
             or attempt is None
             or attempt.status != "OPEN"
@@ -412,7 +281,7 @@ def _preflight_upload(db, session_id, task_id, attempt_id, recording_id):
             or row.status not in ("STARTED", "SAVED")
         ):
             raise HTTPException(409, "Recording is not available for upload")
-        return revision.task_type, row.sha256
+        return RECORDINGS[revision.task_type].inspect_audio, row.sha256
 
 
 def _persist_upload(
@@ -433,13 +302,11 @@ def _persist_upload(
         confirm_write_access(db, session_id, credential_id)
         _, _, revision = task_row(db, session_id, task_id)
         try:
-            action = speaking.save if revision.task_type == "speaking" else save_recording
+            handler = recording_actions(revision.task_type)
             extra = (
-                {"duration_seconds": audio_info.duration_seconds}
-                if revision.task_type == "speaking"
-                else {}
+                {"duration_seconds": audio_info.duration_seconds} if handler.inspect_audio else {}
             )
-            row = action(
+            row = handler.save(
                 db,
                 session_id=session_id,
                 session_task_id=task_id,
@@ -471,13 +338,13 @@ async def upload(
     media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if not re.fullmatch(r"audio/[a-z0-9][a-z0-9!#$&^_.+\-]*", media_type):
         raise HTTPException(422, "An audio media type is required")
-    task_type, existing_digest = await run_in_threadpool(
+    needs_inspection, existing_digest = await run_in_threadpool(
         _preflight_upload, db, session_id, task_id, attempt_id, recording_id
     )
     digest = hashlib.sha256()
     file, path = await run_in_threadpool(store.staging_file)
     size = 0
-    audio_tools = AudioTools() if task_type == "speaking" else None
+    audio_tools = AudioTools() if needs_inspection else None
     try:
         with file:
             async for chunk in request.stream():
@@ -494,10 +361,10 @@ async def upload(
             await run_in_threadpool(file.flush)
             await run_in_threadpool(os.fsync, file.fileno())
         sha = digest.hexdigest()
-        if task_type == "speaking" and existing_digest is not None and sha != existing_digest:
+        if needs_inspection and existing_digest is not None and sha != existing_digest:
             raise HTTPException(409, "Recording upload conflicts")
         audio_info = None
-        if task_type == "speaking":
+        if needs_inspection:
             try:
                 audio_info = await run_in_threadpool(inspect_audio, path, audio_tools)
             except AudioError as exc:
@@ -554,7 +421,7 @@ def list_recordings(
     db: Session = read_db,
 ):
     task, _, revision = task_row(db, session_id, task_id)
-    if revision.task_type not in ("repetition", "qa", "speaking"):
+    if revision.task_type not in RECORDINGS:
         raise HTTPException(404, "Recordings not available")
     rows = (
         []
@@ -588,7 +455,7 @@ def recording_content(
             Recording.status == "SAVED",
         )
     )
-    if revision.task_type not in ("repetition", "qa", "speaking") or row is None:
+    if revision.task_type not in RECORDINGS or row is None:
         raise HTTPException(404, "Recording not found")
     try:
         data = store.read(row.storage_ref, row.sha256)
