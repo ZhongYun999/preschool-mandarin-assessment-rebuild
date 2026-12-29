@@ -4,6 +4,7 @@ import io
 import os
 import wave
 
+from app.evaluation.dashscope_diagnostic import exception_diagnostic, supplier_diagnostic
 from app.media.fixed_audio import AudioData
 
 
@@ -17,6 +18,7 @@ class TTSError(Exception):
 class DashScopeSynthesizer:
     def __init__(self, client_factory=None):
         self._factory = client_factory
+        self.last_diagnostic = None
 
     def validate(self, config: dict) -> None:
         permitted = {
@@ -67,6 +69,8 @@ class DashScopeSynthesizer:
         from dashscope import errors
 
         factory = self._factory or dashscope.Client
+        diagnostic = {"format": "pcm_s16le", "sample_rate": config["sample_rate"], "pcm_bytes": 0}
+        self.last_diagnostic = diagnostic
         try:
             client = factory(
                 api_key=os.environ["DASHSCOPE_API_KEY"],
@@ -74,33 +78,81 @@ class DashScopeSynthesizer:
                 region=config.get("region"),
                 workspace=config.get("workspace"),
             )
-            data = client.audio.tts.synthesize(
-                source_text,
+            chunks = []
+            finished = False
+            with client.audio.tts.connect(
                 model=config["model"],
                 voice=config["voice"],
-                format=config["format"],
+                format="pcm",
                 sample_rate=config["sample_rate"],
                 rate=config["speed"],
-            )
-        except errors.AuthenticationError:
+            ) as session:
+                session.send_text(source_text)
+                session.stop()
+                for event in session.events():
+                    if isinstance(event, bytes):
+                        if finished:
+                            raise TTSError("invalid_audio", uncertain=True)
+                        chunks.append(event)
+                        diagnostic["pcm_bytes"] += len(event)
+                    elif isinstance(event, dict):
+                        header = event.get("header")
+                        if isinstance(header, dict):
+                            trace = supplier_diagnostic(
+                                request_id=header.get("request_id"),
+                                credential=os.environ["DASHSCOPE_API_KEY"],
+                            )
+                            if trace["request_id"]:
+                                diagnostic["request_id"] = trace["request_id"]
+                            task = supplier_diagnostic(
+                                request_id=header.get("task_id"),
+                                credential=os.environ["DASHSCOPE_API_KEY"],
+                            )
+                            if task["request_id"]:
+                                diagnostic["task_id"] = task["request_id"]
+                            if header.get("event") == "task-finished":
+                                finished = True
+                diagnostic["task_finished"] = finished
+            if not finished:
+                raise TTSError("provider_unknown", uncertain=True)
+            pcm = b"".join(chunks)
+            if not pcm or len(pcm) % 2 or (pcm[:4] == b"RIFF" and pcm[8:12] == b"WAVE"):
+                raise TTSError("invalid_audio", uncertain=True)
+            output = io.BytesIO()
+            with wave.open(output, "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(config["sample_rate"])
+                wav.writeframes(pcm)
+            data = output.getvalue()
+        except TTSError:
+            raise
+        except errors.AuthenticationError as exc:
+            diagnostic["provider"] = exception_diagnostic(exc, os.environ["DASHSCOPE_API_KEY"])
             raise TTSError("authentication") from None
         except errors.PermissionDeniedError as exc:
+            diagnostic["provider"] = exception_diagnostic(exc, os.environ["DASHSCOPE_API_KEY"])
             raise TTSError(
                 "quota" if exc.code in {"Arrearage", "insufficient_quota"} else "permission"
             ) from None
         except errors.RateLimitError as exc:
+            diagnostic["provider"] = exception_diagnostic(exc, os.environ["DASHSCOPE_API_KEY"])
             raise TTSError(
                 "quota"
                 if exc.code in {"insufficient_quota", "Throttling.AllocationQuota"}
                 else "rate_limit"
             ) from None
-        except errors.BadRequestError:
+        except errors.BadRequestError as exc:
+            diagnostic["provider"] = exception_diagnostic(exc, os.environ["DASHSCOPE_API_KEY"])
             raise TTSError("invalid_config") from None
-        except errors.APITimeoutError:
+        except errors.APITimeoutError as exc:
+            diagnostic["provider"] = exception_diagnostic(exc, os.environ["DASHSCOPE_API_KEY"])
             raise TTSError("timeout", uncertain=True) from None
-        except errors.APIConnectionError:
+        except errors.APIConnectionError as exc:
+            diagnostic["provider"] = exception_diagnostic(exc, os.environ["DASHSCOPE_API_KEY"])
             raise TTSError("network", uncertain=True) from None
-        except Exception:  # noqa: BLE001 - never expose SDK exception text or assume charge status
+        except Exception as exc:  # noqa: BLE001 - never expose SDK exception text or assume charge status
+            diagnostic["provider"] = exception_diagnostic(exc, os.environ["DASHSCOPE_API_KEY"])
             raise TTSError("provider_unknown", uncertain=True) from None
         try:
             with wave.open(io.BytesIO(data), "rb") as f:
