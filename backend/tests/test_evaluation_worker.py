@@ -19,7 +19,8 @@ from test_publication import TEST_AUDIO_CONFIG, TestPlugin
 from test_submission import deliver, submit
 from test_taskbank import CONTENT, write
 
-from app.evaluation.models import EvaluationJob, RawEvaluation
+from app.evaluation.dashscope_diagnostic import ASROutcomeUnknown
+from app.evaluation.models import EvaluationDiagnosticEvidence, EvaluationJob, RawEvaluation
 from app.evaluation.worker import (
     AdapterResult,
     InputSnapshot,
@@ -73,6 +74,30 @@ class MissingAudioAdapter(FakeAdapter):
         if "audio_id" not in submission.inputs:
             return
         raise AssertionError("Unexpected audio fixture")
+
+
+def test_asr_unknown_diagnostic_is_saved_with_raw_evaluation(db, context):
+    class TimedOut(FakeAdapter):
+        def evaluate(self, inputs, requirement):
+            raise ASROutcomeUnknown(
+                {
+                    "provider_code": "InternalError",
+                    "message": None,
+                    "request_id": "req-123",
+                    "http_status": 503,
+                }
+            )
+
+    _, job_id = prepare(db, context)
+    assert execute_claim(db, claim(db, job_id, TimedOut()))
+    with Session(db) as session:
+        job = session.get(EvaluationJob, job_id)
+        raw = session.scalar(select(RawEvaluation).where(RawEvaluation.job_id == job_id))
+        assert job.status == raw.status == "UNKNOWN" and raw.payload is None
+        assert (
+            session.get(EvaluationDiagnosticEvidence, raw.evaluation_id).evidence["http_status"]
+            == 503
+        )
 
 
 def reg():
@@ -392,7 +417,7 @@ def test_downgrade_refuses_existing_evidence(db, context):
             command.downgrade(config, "0011_session_task_identity")
         c.rollback()
         assert c.scalar(text("SELECT count(*) FROM raw_evaluations")) == 1
-        assert c.scalar(text("SELECT version_num FROM alembic_version")) == "0027_auth_users_sessions"
+        assert c.scalar(text("SELECT version_num FROM alembic_version")) == "0029_asr_diagnostics"
 
 
 def test_retry_rejects_changed_resolved_input_identity(db, context):

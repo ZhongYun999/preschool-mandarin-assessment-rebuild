@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, Text, UniqueConstraint
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, Text, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -21,6 +21,9 @@ class SpeakingASR(Base):
         CheckConstraint(
             "semantic IS NULL OR semantic IN ('TRANSCRIBED','NO_RECOGNIZED_SPEECH')",
             name="ck_speaking_asr_semantic",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(diagnostic_history) = 'array'", name="ck_speaking_asr_diagnostic_history"
         ),
         CheckConstraint(
             "(status <> 'READY' AND semantic IS NULL AND transcript IS NULL) OR "
@@ -50,6 +53,9 @@ class SpeakingASR(Base):
     provider: Mapped[str | None] = mapped_column(Text)
     model: Mapped[str | None] = mapped_column(Text)
     request_id: Mapped[str | None] = mapped_column(Text)
+    diagnostic_history: Mapped[list] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
     error_code: Mapped[str | None] = mapped_column(Text)
     retry_request_id: Mapped[str | None] = mapped_column(Text)
     retry_expected_attempts: Mapped[int | None] = mapped_column(Integer)

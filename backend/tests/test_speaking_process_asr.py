@@ -88,6 +88,29 @@ def segment(client, root, base, h, aid, req):
     return UUID(item["asr"]["operation_id"]), item
 
 
+@pytest.mark.db_isolated
+def test_downgrade_preserves_process_asr_diagnostics(db, client, flow):
+    from pathlib import Path
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy.exc import DBAPIError
+
+    root, base, h, aid = ready(client, flow)
+    operation_id, _ = segment(client, root, base, h, aid, "rec")
+    with Session(db) as session, session.begin():
+        session.get(SpeakingASR, operation_id).diagnostic_history = [{"status": "FAILED"}]
+    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    with db.connect() as connection:
+        config.attributes["connection"] = connection
+        with pytest.raises(DBAPIError, match="cannot discard ASR diagnostic history"):
+            command.downgrade(config, "0028_evaluation_diagnostics")
+        connection.rollback()
+        assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
+            "0029_asr_diagnostics"
+        )
+
+
 @pytest.mark.parametrize("mode", ["TEXT", "NO_TEXT"])
 def test_three_segments_and_checkpoint_b(db, client, flow, mode):
     root, base, h, aid = ready(client, flow)
@@ -140,6 +163,46 @@ def test_failure_retry_without_rerecording(db, client, flow, mode):
     assert execute(db, claim(db, job, REQUIREMENT), FakeASR())
     state = client.get(root, headers=h).json()["tasks"][0]
     assert len(state["speaking"]["segments"]) == 1 and state["speaking"]["checkpoint_b"]
+
+
+def test_failure_diagnostic_survives_authorized_retry(db, client, flow):
+    root, base, h, aid = ready(client, flow)
+    job, item = segment(client, root, base, h, aid, "rec")
+
+    class Rejected(FakeASR):
+        def evaluate(self, inputs, requirement):
+            raise KnownFailure(
+                "ASR_REQUEST_REJECTED",
+                diagnostic={
+                    "provider_code": "InvalidParameter",
+                    "message": "Unsupported audio format",
+                    "request_id": "req-123",
+                    "http_status": 400,
+                },
+            )
+
+    assert execute(db, claim(db, job, REQUIREMENT), Rejected())
+    with Session(db) as s:
+        row = s.get(SpeakingASR, job)
+        assert row.status == "FAILED" and row.request_id == "req-123"
+        assert row.diagnostic_history[0]["provider_code"] == "InvalidParameter"
+    endpoint = base + "/segments/" + item["segment_id"] + "/asr/retry"
+    assert (
+        client.post(
+            endpoint,
+            headers=h,
+            json={
+                "attempt_id": aid,
+                "request_id": "retry",
+                "expected_attempts": 1,
+            },
+        ).status_code
+        == 200
+    )
+    assert execute(db, claim(db, job, REQUIREMENT), FakeASR())
+    with Session(db) as s:
+        row = s.get(SpeakingASR, job)
+        assert row.status == "READY" and len(row.diagnostic_history) == 1
 
 
 def test_worker_competition_and_expired_claim(db, client, flow):

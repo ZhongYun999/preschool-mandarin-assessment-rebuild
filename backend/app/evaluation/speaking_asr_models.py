@@ -77,12 +77,17 @@ class SpeakingFormalASRAttempt(Base):
             "status IN ('RUNNING','READY','FAILED','INVALID','UNKNOWN','UNDISPATCHED')",
             name="ck_formal_asr_attempt_status",
         ),
+        CheckConstraint(
+            "diagnostic IS NULL OR jsonb_typeof(diagnostic) = 'object'",
+            name="ck_formal_asr_attempt_diagnostic",
+        ),
     )
     execution_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
     operation_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
     status: Mapped[str] = mapped_column(Text, nullable=False)
     dispatch_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     request_id: Mapped[str | None] = mapped_column(Text)
+    diagnostic: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     error_code: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
