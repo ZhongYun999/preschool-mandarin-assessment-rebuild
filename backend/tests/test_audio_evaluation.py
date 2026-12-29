@@ -4,6 +4,7 @@ from dataclasses import asdict, replace
 from datetime import timedelta
 
 import pytest
+from audio_helpers import wav_spec
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from test_asr_dependency import adapters, claim
@@ -75,9 +76,7 @@ class PreparingAsr:
 
 def setup_asr(f, tmp_path, no_text=False):
     tools = AudioTools()
-    spec = AudioSpec(
-        "wav", "pcm_s16le", 8000, 1, "test-v1", tools.version(), tools.version(probe=True)
-    )
+    spec = wav_spec(tools, "test-v1", 8000)
     asr = PreparingAsr(f, spec, tools, RecordingStore(tmp_path / "derived"), no_text)
     _, llm, acoustic, sources = adapters(f)
     sources[("test-asr", "1")] = asr

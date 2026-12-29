@@ -9,9 +9,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 import pytest
+from audio_helpers import wav_spec
 
 from app.media.audio_inspection import AudioError, AudioTools
-from app.media.audio_normalization import AudioSpec, prepare_audio
+from app.media.audio_normalization import prepare_audio
 from app.media.recording_store import RecordingStore
 
 
@@ -30,9 +31,7 @@ def audio(tmp_path):
     original = RecordingStore(tmp_path / "original")
     derived = RecordingStore(tmp_path / "derived")
     tools = AudioTools()
-    spec = AudioSpec(
-        "wav", "pcm_s16le", 16000, 1, "test-v1", tools.version(), tools.version(probe=True)
-    )
+    spec = wav_spec(tools, "test-v1", 16000)
 
     def save(data, mime="audio/wav"):
         digest = hashlib.sha256(data).hexdigest()

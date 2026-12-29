@@ -8,6 +8,7 @@ from dataclasses import asdict
 from datetime import timedelta
 
 import pytest
+from audio_helpers import wav_spec
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
@@ -30,7 +31,6 @@ from app.evaluation.worker import (
     recover_expired,
 )
 from app.media.audio_inspection import AudioTools
-from app.media.audio_normalization import AudioSpec
 from app.media.recording_store import RecordingStore
 from app.scoring.registry import PRODUCTION_REGISTRY, EvaluationContract
 
@@ -46,9 +46,7 @@ def pcm(samples):
 
 
 def params(tools):
-    spec = AudioSpec(
-        "wav", "pcm_s16le", 16000, 1, "acoustic-prep-v1", tools.version(), tools.version(probe=True)
-    )
+    spec = wav_spec(tools, "acoustic-prep-v1", 16000)
     return {
         "audio_spec": asdict(spec),
         "processing_version": spec.processing_version,

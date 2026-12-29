@@ -9,6 +9,7 @@ import httpx
 import pytest
 import test_asr_dependency as dependency_tests
 import test_qa_http
+from audio_helpers import wav_spec
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from test_asr_dependency import ACOUSTIC, LLM, Plugin, adapters, claim
@@ -26,7 +27,6 @@ from app.evaluation.worker import (
     run_once,
 )
 from app.media.audio_inspection import AudioTools
-from app.media.audio_normalization import AudioSpec
 from app.media.recording_store import RecordingStore
 from app.scoring.models import FinalScoreResult
 from app.scoring.registry import QWEN_ASR_CONTRACT, EvaluationContract, Registry
@@ -40,9 +40,7 @@ def flow(dependency_flow, monkeypatch, tmp_path):
     monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key-not-real")
     monkeypatch.setattr(test_qa_http, "wav", lambda: make_wav(rate=8000))
     tools = AudioTools()
-    spec = AudioSpec(
-        "wav", "pcm_s16le", 16000, 1, "test-v1", tools.version(), tools.version(probe=True)
-    )
+    spec = wav_spec(tools, "test-v1", 16000)
     parameters = {
         "model": MODEL,
         "region": "cn-beijing",

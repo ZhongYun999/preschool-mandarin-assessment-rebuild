@@ -8,6 +8,7 @@ import dashscope
 import httpx
 import pytest
 import test_asr_dependency as common
+from audio_helpers import wav_spec
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from test_asr_dependency import ACOUSTIC, Plugin, adapters, claim
@@ -30,7 +31,6 @@ from app.evaluation.worker import (
     run_once,
 )
 from app.media.audio_inspection import AudioTools
-from app.media.audio_normalization import AudioSpec
 from app.media.recording_store import RecordingStore
 from app.scoring.models import FinalScoreResult
 from app.scoring.registry import (
@@ -48,9 +48,7 @@ pytest_plugins = ("test_asr_dependency",)
 def pipeline(dependency_flow, monkeypatch, tmp_path):
     monkeypatch.setenv("DASHSCOPE_API_KEY", "test-key-not-real")
     tools = AudioTools()
-    spec = AudioSpec(
-        "wav", "pcm_s16le", 16000, 1, "test-v1", tools.version(), tools.version(probe=True)
-    )
+    spec = wav_spec(tools, "test-v1", 16000)
     asr = {
         "source": ASR_SOURCE,
         "version": ASR_VERSION,
