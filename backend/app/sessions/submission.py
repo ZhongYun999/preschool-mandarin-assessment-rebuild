@@ -3,7 +3,6 @@
 Internal services require caller authorization and a caller-owned transaction.
 """
 
-import hashlib
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID, uuid4
@@ -228,6 +227,10 @@ def _busy(session, attempt_id):
 
 def effective_replay_ids(session, attempt_id):
     rows = session.scalars(select(Playback).where(Playback.attempt_id == attempt_id)).all()
+    return completed_replays(rows)
+
+
+def completed_replays(rows):
     originals = {row.playback_id: row for row in rows if row.kind == "USER_REPLAY"}
     completed_retries = {
         row.retry_of_id
@@ -262,191 +265,64 @@ def start_playback(
     help_request_id: UUID | None = None,
     store=None,
 ) -> Playback:
+    from app.task_types.dispatch import RECORDINGS, SPECIAL_PLAYBACK, SUPPORTED
+
     _identity(request_id)
     task, attempt = _locked(session, session_id, session_task_id, attempt_id)
     _open(task, attempt)
+    revision = _revision(session, task)
+    if revision.task_type not in SUPPORTED:
+        raise ValueError("Unsupported task type")
+    handler = SPECIAL_PLAYBACK.get(revision.task_type)
     previous = session.scalar(
         select(Playback).where(Playback.attempt_id == attempt_id, Playback.request_id == request_id)
     )
     if previous:
-        from app.task_types.speaking_guidance import GuidanceAudio
-
-        previous_audio = (
-            session.get(GuidanceAudio, previous.guidance_audio_id)
-            if previous.guidance_audio_id
-            else None
-        )
-        previous_root = (
-            session.get(Playback, previous.retry_of_id) if previous.retry_of_id else None
-        )
-        replay_identity = previous.kind == "USER_REPLAY" or (
-            previous_root is not None and previous_root.kind == "USER_REPLAY"
-        )
-        if (
-            previous.kind,
-            previous.retry_of_id,
-            previous_audio.help_request_id if previous_audio and not replay_identity else None,
-        ) != (kind, retry_of_id, help_request_id):
+        previous_help = handler.request_help_id(session, previous) if handler else None
+        if (previous.kind, previous.retry_of_id, previous_help) != (
+            kind,
+            retry_of_id,
+            help_request_id,
+        ):
             raise ValueError("Playback request conflicts")
         return previous
-    revision = _revision(session, task)
-    if revision.task_type not in ("instruction", "repetition", "qa", "speaking"):
-        raise ValueError("Unsupported task type")
-    if revision.task_type in ("speaking", "repetition", "qa") and recording_busy(
-        session, attempt_id
-    ):
+    if revision.task_type in RECORDINGS and recording_busy(session, attempt_id):
         raise ValueError("Recording in progress")
     facts = playback_facts(session, attempt_id, revision.guide_text)
     if facts.busy:
         raise ValueError("Playback in progress")
-    original = session.get(Playback, retry_of_id) if retry_of_id else None
-    if revision.task_type == "speaking" and (
-        kind == "USER_REPLAY"
-        or (kind == "TECHNICAL_RETRY" and original is not None and original.kind == "USER_REPLAY")
-    ):
-        from app.media.fixed_audio import AudioStore
-        from app.task_types.speaking import replay_allowed, replay_frozen_resource, replay_target
-        from app.task_types.speaking_guidance import GuidanceAudio
-
-        if help_request_id is not None or not replay_allowed(session, attempt_id, revision):
-            raise ValueError("Speaking replay is not allowed in this stage")
-        if kind == "USER_REPLAY":
-            if retry_of_id is not None:
-                raise ValueError("Unexpected retry identity")
-            _, audio, _ = replay_target(session, task, attempt_id)
-            if audio is None:
-                raise ValueError("Replay audio unavailable")
-            audio_id = audio.audio_id if isinstance(audio, FixedAudio) else None
-            guidance_audio_id = audio.audio_id if isinstance(audio, GuidanceAudio) else None
-        else:
-            if (
-                original.attempt_id != attempt_id
-                or original.status != "FAILED"
-                or session.scalar(
-                    select(Playback.playback_id).where(
-                        Playback.retry_of_id == original.playback_id, Playback.status == "COMPLETED"
-                    )
-                )
-                is not None
-            ):
-                raise ValueError("Invalid replay technical retry")
-            audio_id, guidance_audio_id = original.audio_id, original.guidance_audio_id
-        row = Playback(
-            playback_id=uuid4(),
-            attempt_id=attempt_id,
-            request_id=request_id,
-            kind=kind,
-            status="STARTED",
-            audio_id=audio_id,
-            guidance_audio_id=guidance_audio_id,
-            retry_of_id=retry_of_id,
-        )
-        replay_frozen_resource(session, task, attempt_id, row, store or AudioStore())
-        session.add(row)
-        session.flush()
-        return row
-    if kind == "GUIDANCE" or (kind == "TECHNICAL_RETRY" and help_request_id is not None):
-        from app.media.fixed_audio import AudioStore
-        from app.task_types.speaking_guidance import GuidanceAudio, active_help
-
-        help_row = active_help(session, attempt_id)
-        audio = session.scalar(
-            select(GuidanceAudio).where(GuidanceAudio.help_request_id == help_request_id)
-        )
-        if (
-            revision.task_type != "speaking"
-            or help_row is None
-            or help_row.help_request_id != help_request_id
-            or help_row.status != "READY"
-            or audio is None
-            or audio.status != "READY"
-            or audio.attempt_id != attempt_id
-            or not help_row.guidance_text
-            or hashlib.sha256(help_row.guidance_text.encode("utf-8")).hexdigest()
-            != audio.text_sha256
-        ):
-            raise ValueError("Guidance audio is not available")
-        if kind == "GUIDANCE":
-            if (
-                retry_of_id is not None
-                or session.scalar(
-                    select(Playback.playback_id)
-                    .where(Playback.guidance_audio_id == audio.audio_id)
-                    .limit(1)
-                )
-                is not None
-            ):
-                raise ValueError("Guidance delivery already started")
-        else:
-            original = session.get(Playback, retry_of_id) if retry_of_id else None
-            if (
-                original is None
-                or original.attempt_id != attempt_id
-                or original.kind != "GUIDANCE"
-                or original.status != "FAILED"
-                or original.guidance_audio_id != audio.audio_id
-                or session.scalar(
-                    select(Playback.playback_id).where(
-                        Playback.retry_of_id == original.playback_id, Playback.status == "COMPLETED"
-                    )
-                )
-                is not None
-            ):
-                raise ValueError("Invalid guidance technical retry")
-        try:
-            (store or AudioStore()).read(audio.storage_ref, audio.content_sha256)
-        except (ValueError, OSError):
-            raise ValueError("Guidance audio unavailable") from None
-        row = Playback(
-            playback_id=uuid4(),
-            attempt_id=attempt_id,
-            request_id=request_id,
-            kind=kind,
-            status="STARTED",
-            guidance_audio_id=audio.audio_id,
-            retry_of_id=retry_of_id,
-        )
-        session.add(row)
-        session.flush()
-        return row
-    if help_request_id is not None:
-        raise ValueError("Unexpected help request identity")
+    original = None
     if kind == "TECHNICAL_RETRY":
-        original = session.get(Playback, retry_of_id) if retry_of_id else None
-        if (
-            original is None
-            or original.attempt_id != attempt_id
-            or original.status != "FAILED"
-            or original.kind not in ("GUIDE", "INITIAL_PROMPT", "USER_REPLAY")
-        ):
+        original = next((p for p in facts.rows if p.playback_id == retry_of_id), None)
+        if original is None or original.status != "FAILED" or retry_of_id in facts.recovered:
             raise ValueError("Invalid technical retry")
-        if revision.task_type == "speaking" and original.kind == "USER_REPLAY":
-            raise ValueError("Speaking replay is not available")
-        role = facts.retry_role(original)
-        if role is None:
-            raise ValueError("Delivery already completed")
-    else:
-        if retry_of_id is not None:
-            raise ValueError("Unexpected retry identity")
-        role = facts.fixed_role(kind)
-        if role is None:
-            raise ValueError("Playback is not allowed in this stage")
-    audio = session.scalar(
-        select(FixedAudio).where(
-            FixedAudio.paper_entry_id == task.paper_entry_id, FixedAudio.role == role
-        )
-    )
-    if audio is None or audio.status != "READY":
-        raise ValueError("Frozen audio unavailable")
+    elif retry_of_id is not None:
+        raise ValueError("Unexpected retry identity")
     row = Playback(
         playback_id=uuid4(),
         attempt_id=attempt_id,
         request_id=request_id,
         kind=kind,
         status="STARTED",
-        audio_id=audio.audio_id,
         retry_of_id=retry_of_id,
     )
+    source = original.kind if original else kind
+    if handler and source in handler.KINDS:
+        handler.bind(session, task, row, original, facts, help_request_id, store)
+    else:
+        if help_request_id is not None:
+            raise ValueError("Unexpected help request identity")
+        role = facts.retry_role(original) if original else facts.fixed_role(kind)
+        if role is None:
+            raise ValueError("Playback is not allowed in this stage")
+        audio = session.scalar(
+            select(FixedAudio).where(
+                FixedAudio.paper_entry_id == task.paper_entry_id, FixedAudio.role == role
+            )
+        )
+        if audio is None or audio.status != "READY":
+            raise ValueError("Frozen audio unavailable")
+        row.audio_id = audio.audio_id
     session.add(row)
     session.flush()
     return row
@@ -477,81 +353,18 @@ def finish_playback(
         if row.status != result:
             raise ValueError(f"Playback result conflicts: current status {row.status}")
         return row
-    original = session.get(Playback, row.retry_of_id) if row.retry_of_id else None
-    if (
-        completed
-        and _revision(session, task).task_type == "speaking"
-        and (
-            row.kind == "USER_REPLAY"
-            or (
-                row.kind == "TECHNICAL_RETRY"
-                and original is not None
-                and original.kind == "USER_REPLAY"
-            )
-        )
-    ):
-        from app.media.fixed_audio import AudioStore
-        from app.task_types.speaking import replay_frozen_resource
+    after_receipt = None
+    if completed:
+        from app.task_types.dispatch import SPECIAL_PLAYBACK
 
-        if row.kind == "TECHNICAL_RETRY" and (
-            original.attempt_id != attempt_id
-            or original.status != "FAILED"
-            or (row.audio_id, row.guidance_audio_id)
-            != (original.audio_id, original.guidance_audio_id)
-        ):
-            raise ValueError("Replay retry identity mismatch")
-        replay_frozen_resource(session, task, attempt_id, row, store or AudioStore())
-        row.status = result
-        session.flush()
-        return row
-    if completed and row.guidance_audio_id is not None:
-        from app.media.fixed_audio import AudioStore
-        from app.task_types.speaking_guidance import GuidanceAudio, SpeakingHelpRequest
-
-        audio = session.get(GuidanceAudio, row.guidance_audio_id)
-        help_row = (
-            session.scalar(
-                select(SpeakingHelpRequest)
-                .where(SpeakingHelpRequest.help_request_id == audio.help_request_id)
-                .with_for_update()
-            )
-            if audio
-            else None
-        )
-        if (
-            audio is None
-            or audio.status != "READY"
-            or audio.attempt_id != attempt_id
-            or help_row is None
-            or help_row.attempt_id != attempt_id
-            or help_row.status != "READY"
-            or row.kind not in ("GUIDANCE", "TECHNICAL_RETRY")
-            or not help_row.guidance_text
-            or hashlib.sha256(help_row.guidance_text.encode("utf-8")).hexdigest()
-            != audio.text_sha256
-        ):
-            raise ValueError("Guidance delivery identity mismatch")
-        if row.kind == "TECHNICAL_RETRY":
-            original = session.get(Playback, row.retry_of_id)
-            if (
-                original is None
-                or original.kind != "GUIDANCE"
-                or original.status != "FAILED"
-                or original.guidance_audio_id != audio.audio_id
-                or original.attempt_id != attempt_id
-            ):
-                raise ValueError("Guidance retry identity mismatch")
-        try:
-            (store or AudioStore()).read(audio.storage_ref, audio.content_sha256)
-        except (ValueError, OSError):
-            raise ValueError("Guidance audio unavailable") from None
-        row.status = result
-        session.flush()
-        help_row.status = "DELIVERED"
-        session.flush()
-        return row
+        handler = SPECIAL_PLAYBACK.get(_revision(session, task).task_type)
+        if handler:
+            after_receipt = handler.validate_completion(session, task, row, store)
     row.status = result
     session.flush()
+    if after_receipt:
+        after_receipt()
+        session.flush()
     return row
 
 

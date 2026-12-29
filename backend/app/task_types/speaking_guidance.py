@@ -22,7 +22,6 @@ from app.database import Base
 from app.media.recording import recording_busy
 from app.sessions.assessment_session import _identity
 from app.sessions.submission import playback_facts
-from app.task_types.speaking import SpeakingSegment, current
 from app.task_types.speaking_asr import SpeakingASR
 
 
@@ -135,6 +134,8 @@ def active_help(db, attempt_id):
 
 
 def request_help(db, *, session_id, session_task_id, attempt_id, request_id):
+    from app.task_types.speaking import SpeakingSegment, can_interact, current
+
     _identity(request_id)
     revision = current(db, session_id, session_task_id, attempt_id)
     previous = db.scalar(
@@ -145,12 +146,6 @@ def request_help(db, *, session_id, session_task_id, attempt_id, request_id):
     )
     if previous is not None:
         return previous
-    if (
-        not playback_facts(db, attempt_id, revision.guide_text).answer_ready
-        or recording_busy(db, attempt_id)
-        or active_help(db, attempt_id) is not None
-    ):
-        raise ValueError("Help is not allowed in this stage")
     segments = list(
         db.scalars(
             select(SpeakingSegment)
@@ -158,11 +153,26 @@ def request_help(db, *, session_id, session_task_id, attempt_id, request_id):
             .order_by(SpeakingSegment.position)
         )
     )
+    recognition = {
+        r.segment_id: r
+        for r in db.scalars(select(SpeakingASR).where(SpeakingASR.attempt_id == attempt_id))
+    }
+    pending = any(
+        s.segment_id not in recognition or recognition[s.segment_id].status != "READY"
+        for s in segments
+    )
+    if not can_interact(
+        playback_facts(db, attempt_id, revision.guide_text),
+        recording_busy(db, attempt_id),
+        active_help(db, attempt_id),
+        pending,
+    ):
+        raise ValueError(
+            "Recognition is not complete" if pending else "Help is not allowed in this stage"
+        )
     frontier = []
     for segment in segments:
-        asr = db.scalar(select(SpeakingASR).where(SpeakingASR.segment_id == segment.segment_id))
-        if asr is None or asr.status != "READY":
-            raise ValueError("Recognition is not complete")
+        asr = recognition[segment.segment_id]
         frontier.append(
             {
                 "segment_id": str(segment.segment_id),

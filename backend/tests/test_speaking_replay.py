@@ -392,3 +392,34 @@ def test_deleted_frozen_audio_cannot_complete_replay(db, client, flow):
     state = client.get(root, headers=headers).json()["tasks"][0]
     assert "START_USER_REPLAY" not in state["allowed_actions"]
     assert "RETRY_PLAYBACK" not in state["allowed_actions"]
+
+
+def test_state_verifies_shared_retry_audio_once_and_rechecks_next_query(client, flow, monkeypatch):
+    from app.api.teacher_api import get_audio_store
+    from app.main import app
+
+    root, base, headers, aid = ready(client, flow)
+    failed = []
+    for request in ("one", "two"):
+        replay = start(client, base, headers, aid, request).json()
+        assert finish(client, base, headers, aid, replay, False).status_code == 200
+        failed.append(replay["playback_id"])
+    store = app.dependency_overrides[get_audio_store]()
+    read = store.read
+    calls = []
+
+    def tracked(ref, digest):
+        calls.append(ref)
+        return read(ref, digest)
+
+    monkeypatch.setattr(store, "read", tracked)
+    monkeypatch.setitem(app.dependency_overrides, get_audio_store, lambda: store)
+    state = client.get(root, headers=headers).json()["tasks"][0]
+    assert set(state["speaking"]["replay_retry_ids"]) == set(failed)
+    assert len(calls) == 1
+    (store.root / calls[0]).unlink()
+    state = client.get(root, headers=headers).json()["tasks"][0]
+    assert len(calls) == 2
+    assert not state["speaking"]["replay_retry_ids"]
+    assert not {"RETRY_PLAYBACK", "START_USER_REPLAY"}.intersection(state["allowed_actions"])
+    assert state["speaking"]["replay_count"] == 0

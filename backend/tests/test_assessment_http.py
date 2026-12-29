@@ -563,3 +563,35 @@ def test_teacher_can_create_session_and_issue_credential(db, client, setup_api):
         ).status_code
         == 200
     )
+
+
+def test_unregistered_dialogue_has_no_assessment_actions(db, bank, client, tmp_path, monkeypatch):
+    from test_fixed_audio import Synth, published
+
+    from app.media.fixed_audio import prepare_audio
+
+    paper, _, _, _, registry = published(db, bank)
+    store = AudioStore(tmp_path)
+    prepare_audio(db, paper, store, Synth())
+    monkeypatch.setitem(app.dependency_overrides, get_audio_store, lambda: store)
+    monkeypatch.setitem(app.dependency_overrides, get_scoring_registry, lambda: registry)
+    sid = client.post("/teacher/assessment/sessions", json=create_body(paper), headers=AUTH).json()[
+        "session_id"
+    ]
+    headers = access(issue(client, sid))
+    root = f"/assessment/sessions/{sid}"
+    qa, dialogue = client.get(root, headers=headers).json()["tasks"]
+    assert qa["task_type"] == "qa" and qa["allowed_actions"] == ["START_ATTEMPT"]
+    assert dialogue["task_type"] == "dialogue" and not dialogue["allowed_actions"]
+    url = root + "/tasks/" + dialogue["session_task_id"]
+    assert client.get(url + "/content", headers=headers).status_code == 404
+    assert client.post(url + "/attempt", headers=headers).status_code == 409
+    assert (
+        client.post(
+            url + "/redo",
+            headers=headers,
+            json={"redo_request_id": "redo", "expected_attempt_id": None},
+        ).status_code
+        == 409
+    )
+    assert client.get(url + "/attempt", headers=headers).json()["attempt"] is None

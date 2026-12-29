@@ -20,7 +20,9 @@ from app.papers.paper import PaperEntry
 from app.sessions.assessment_session import Attempt, SessionTask, redo_attempt, start_attempt
 from app.sessions.close_manifest import IncompleteSession, SessionTaskIntegrityError, close_session
 from app.sessions.submission import Playback, finish_playback, start_playback
+from app.task_types.dispatch import SUPPORTED
 from app.task_types.instruction import submit_instruction
+from app.task_types.speaking_guidance import GuidanceAudio, SpeakingHelpRequest
 from app.taskbank.image_store import ImageStore
 from app.taskbank.models import Asset, TaskRevision
 
@@ -77,6 +79,12 @@ def task_row(db, session_id, task_id):
     return row
 
 
+def _require_supported_task(db, session_id, task_id):
+    _, _, revision = task_row(db, session_id, task_id)
+    if revision.task_type not in SUPPORTED:
+        raise HTTPException(409, "Unsupported task type")
+
+
 def attempt_view(attempt):
     return {"attempt_id": attempt.attempt_id, "status": attempt.status}
 
@@ -113,7 +121,7 @@ def content(
     db: Session = read_db,
 ):
     task, entry, revision = task_row(db, session_id, task_id)
-    if revision.task_type not in ("instruction", "repetition", "qa", "speaking"):
+    if revision.task_type not in SUPPORTED:
         raise HTTPException(404, "Content not available")
     base = f"/assessment/sessions/{session_id}/tasks/{task_id}"
     audio = {
@@ -190,7 +198,6 @@ def guidance_audio(
     db: Session = read_db,
     store: AudioStore = audio_store,
 ):
-    from app.task_types.speaking_guidance import GuidanceAudio, SpeakingHelpRequest
 
     task, _, revision = task_row(db, session_id, task_id)
     row = db.scalar(
@@ -263,7 +270,7 @@ def begin(session_id: UUID, task_id: UUID, _auth: UUID = write_auth, db: Session
     with db.begin():
         db.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
         confirm_write_access(db, session_id, _auth)
-        task_row(db, session_id, task_id)
+        _require_supported_task(db, session_id, task_id)
         try:
             return attempt_view(start_attempt(db, session_id=session_id, session_task_id=task_id))
         except ValueError as exc:
@@ -356,7 +363,7 @@ def redo(
     with db.begin():
         db.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
         confirm_write_access(db, session_id, _auth)
-        task_row(db, session_id, task_id)
+        _require_supported_task(db, session_id, task_id)
         try:
             attempt = redo_attempt(
                 db, session_id=session_id, session_task_id=task_id, **body.model_dump()
