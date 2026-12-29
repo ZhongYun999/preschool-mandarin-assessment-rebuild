@@ -14,7 +14,12 @@ from app.evaluation.models import EvaluationJob, RawEvaluation
 from app.evaluation.source_identity import speaking_source
 from app.evaluation.speaking_asr_contract import SCHEMA
 from app.evaluation.speaking_asr_models import SpeakingFormalASRAttempt, SpeakingFormalASROperation
-from app.evaluation.speaking_qwen_adapter import MAX_DATA_URI_BYTES, MAX_SECONDS, encoded_size
+from app.evaluation.speaking_qwen_adapter import (
+    MAX_DATA_URI_BYTES,
+    MAX_SECONDS,
+    SpeakingASRUnknown,
+    encoded_size,
+)
 from app.evaluation.speaking_qwen_contract import (
     SOURCE,
     VERSION,
@@ -287,6 +292,7 @@ def execute(engine, operation_id, token, original_store, derived_store, provider
             status,
             error=exc.code,
             request_id=getattr(exc, "request_id", None),
+            diagnostic=exc.diagnostic,
         )
     except Exception as exc:  # noqa: BLE001
         return _finish_operation(
@@ -296,6 +302,7 @@ def execute(engine, operation_id, token, original_store, derived_store, provider
             "UNKNOWN",
             error="EXTERNAL_OUTCOME_UNKNOWN",
             request_id=getattr(exc, "request_id", None),
+            diagnostic=exc.diagnostic if isinstance(exc, SpeakingASRUnknown) else None,
         )
     return _finish_operation(engine, operation_id, token, "READY", result=result)
 
@@ -310,6 +317,7 @@ def _finish_operation(
     error=None,
     before_dispatch=False,
     request_id=None,
+    diagnostic=None,
 ):
     with Session(engine) as session, session.begin():
         identity = session.get(SpeakingFormalASROperation, operation_id)
@@ -338,6 +346,7 @@ def _finish_operation(
         op.status, op.result, op.error_code = status, result, error
         op.claim_token, op.lease_until = None, None
         attempt.status, attempt.error_code, attempt.finished_at = status, error, now
+        attempt.diagnostic = diagnostic
         if result is not None:
             value = result.get("request_id")
             attempt.request_id = (

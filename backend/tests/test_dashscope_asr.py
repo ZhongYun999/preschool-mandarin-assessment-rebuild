@@ -150,6 +150,37 @@ def test_explicit_rejections_are_known(setup, status, code, expected):
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("with_detail", [True, False])
+def test_supplier_diagnostic_is_safe_and_optional(setup, with_detail):
+    body = {
+        "code": "InvalidParameter",
+        "message": "Unsupported audio format",
+        "request_id": "req-123",
+    }
+    if not with_detail:
+        body = {"code": "InvalidParameter"}
+    adapter = make_adapter(setup, lambda request: httpx.Response(400, json=body))
+    with pytest.raises(KnownFailure) as caught:
+        adapter.evaluate(setup[3], setup[4])
+    assert caught.value.diagnostic == {
+        "provider_code": "InvalidParameter",
+        "message": "Unsupported audio format" if with_detail else None,
+        "request_id": "req-123" if with_detail else None,
+        "http_status": 400,
+    }
+    unsafe = {
+        "code": "InvalidParameter",
+        "message": "Authorization: Bearer test-key-not-real data:audio/wav;base64,AAAA",
+        "request_id": "test-key-not-real",
+    }
+    adapter = make_adapter(setup, lambda request: httpx.Response(400, json=unsafe))
+    with pytest.raises(KnownFailure) as caught:
+        adapter.evaluate(setup[3], setup[4])
+    assert caught.value.diagnostic["message"] is None
+    assert caught.value.diagnostic["request_id"] is None
+    assert "test-key-not-real" not in str(caught.value.diagnostic)
+
+
 @pytest.mark.parametrize("mode", ["timeout", "network", "server"])
 def test_unknown_never_retries(setup, mode):
     calls = []

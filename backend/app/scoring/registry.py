@@ -308,6 +308,17 @@ def _qa_formal_parameters(params):
     return valid_parameters(params)
 
 
+def _ise_parameters(params):
+    from app.evaluation.iflytek_ise import valid_parameters
+
+    return valid_parameters(params)
+
+
+ISE_REPETITION_CONTRACT = EvaluationContract(
+    "iflytek-ise", "1", frozenset({"repetition"}), _ise_parameters, False
+)
+
+
 QA_FORMAL_TEXT_CONTRACT = EvaluationContract(
     "qa-text-evaluation",
     "1",
@@ -320,6 +331,7 @@ QA_FORMAL_TEXT_CONTRACT = EvaluationContract(
 PRODUCTION_REGISTRY = Registry(
     contracts=[
         QWEN_ASR_CONTRACT,
+        ISE_REPETITION_CONTRACT,
         QA_FORMAL_TEXT_CONTRACT,
         SPEAKING_QWEN_ASR_CONTRACT,
         *SPEAKING_TEXT_CONTRACTS,

@@ -1,3 +1,5 @@
+import io
+import wave
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -28,41 +30,103 @@ CONFIG = {
 }
 
 
+def fake_client(events, calls, exception=None):
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def send_text(self, source):
+            calls["source"] = source
+
+        def stop(self):
+            calls["stopped"] = True
+
+        def events(self):
+            yield from events
+            if exception:
+                raise exception
+
+    def factory(**kwargs):
+        calls["client"] = kwargs
+
+        def connect(**params):
+            calls["kwargs"] = params
+            return Session()
+
+        return SimpleNamespace(audio=SimpleNamespace(tts=SimpleNamespace(connect=connect)))
+
+    return factory
+
+
+FINISHED = {"header": {"event": "task-finished", "request_id": "req-123", "task_id": "job-123"}}
+
+
 def test_sdk_mapping_and_audio_validation(monkeypatch):
     monkeypatch.setenv("DASHSCOPE_API_KEY", "private-example-key")
     calls = {}
-
-    def synthesize(source, **kwargs):
-        calls["source"], calls["kwargs"] = source, kwargs
-        return wav()
-
-    def client_factory(**kwargs):
-        calls["client"] = kwargs
-        return SimpleNamespace(audio=SimpleNamespace(tts=SimpleNamespace(synthesize=synthesize)))
-
-    adapter = DashScopeSynthesizer(client_factory)
+    pcm = b"\x01\x02\x03\x04"
+    adapter = DashScopeSynthesizer(fake_client([pcm[:2], pcm[2:], FINISHED], calls))
     result = adapter.synthesize("完整文本? 另一句。", CONFIG)
-    assert result.data == wav() and result.media_type == "audio/wav"
-    assert calls["source"] == "完整文本? 另一句。"
+    with wave.open(io.BytesIO(result.data), "rb") as audio:
+        assert (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) == (8000, 1, 2)
+        assert audio.readframes(audio.getnframes()) == pcm
+    assert result.media_type == "audio/wav"
+    assert calls["source"] == "完整文本? 另一句。" and calls["stopped"]
     assert calls["kwargs"] == {
         "model": "cosyvoice-v2",
         "voice": "voice-test",
-        "format": "wav",
+        "format": "pcm",
         "sample_rate": 8000,
         "rate": 1.25,
     }
     assert calls["client"]["max_retries"] == 0
+    assert adapter.last_diagnostic["request_id"] == "req-123"
+    assert adapter.last_diagnostic["task_id"] == "job-123"
+    assert adapter.last_diagnostic["pcm_bytes"] == len(pcm)
     with pytest.raises(TTSError, match="invalid_config"):
         adapter.synthesize("text", {**CONFIG, "pitch": 5})
     with pytest.raises(ValueError, match="Credentials"):
         validate_config({**CONFIG, "api_key": "private-example-key"})
-    adapter = DashScopeSynthesizer(
-        lambda **kw: SimpleNamespace(
-            audio=SimpleNamespace(tts=SimpleNamespace(synthesize=lambda *a, **k: b"ID3notwav"))
-        )
-    )
-    with pytest.raises(TTSError, match="invalid_audio"):
+
+
+@pytest.mark.parametrize(
+    "events,category",
+    [
+        ([b"ab"], "provider_unknown"),
+        ([b"a", FINISHED], "invalid_audio"),
+        ([FINISHED], "invalid_audio"),
+        ([b"ab", FINISHED, b"cd"], "invalid_audio"),
+    ],
+)
+def test_incomplete_or_invalid_pcm_is_not_accepted(monkeypatch, events, category):
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "secret")
+    adapter = DashScopeSynthesizer(fake_client(events, {}))
+    with pytest.raises(TTSError, match=category) as caught:
         adapter.synthesize("text", CONFIG)
+    assert caught.value.uncertain
+
+
+def test_interrupted_pcm_does_not_become_wav(monkeypatch):
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "secret")
+    adapter = DashScopeSynthesizer(fake_client([b"ab"], {}, errors.APIConnectionError("secret")))
+    with pytest.raises(TTSError, match="network") as caught:
+        adapter.synthesize("text", CONFIG)
+    assert caught.value.uncertain
+
+
+def test_unexpected_placeholder_or_truncated_wav_is_not_accepted_as_pcm(monkeypatch):
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "secret")
+    normal = wav()
+    placeholder = (
+        normal[:4] + b"\xff\xff\xff\x7f" + normal[8:40] + b"\xff\xff\xff\x7f" + normal[44:]
+    )
+    for data in (placeholder, normal[:-2]):
+        adapter = DashScopeSynthesizer(fake_client([data, FINISHED], {}))
+        with pytest.raises(TTSError, match="invalid_audio"):
+            adapter.synthesize("text", CONFIG)
 
 
 @pytest.mark.parametrize(
@@ -77,17 +141,12 @@ def test_sdk_mapping_and_audio_validation(monkeypatch):
 )
 def test_sdk_errors_are_classified_without_secrets(monkeypatch, exception, category, uncertain):
     monkeypatch.setenv("DASHSCOPE_API_KEY", "secret")
-
-    def fail(*args, **kwargs):
-        raise exception
-
-    adapter = DashScopeSynthesizer(
-        lambda **kw: SimpleNamespace(audio=SimpleNamespace(tts=SimpleNamespace(synthesize=fail)))
-    )
+    adapter = DashScopeSynthesizer(fake_client([], {}, exception))
     with pytest.raises(TTSError) as captured:
         adapter.synthesize("text", CONFIG)
     assert captured.value.category == category and captured.value.uncertain == uncertain
     assert "secret" not in str(captured.value)
+    assert "secret" not in str(adapter.last_diagnostic)
 
 
 def test_missing_key_fails_without_call(monkeypatch):
@@ -187,6 +246,8 @@ def test_teacher_status_trigger_retry_and_preview(db, bank, tmp_path, monkeypatc
             assert any(row["diagnostic"] == "file_missing" for row in report["items"])
             assert client.get(f"{path}/{audio_id}/content", headers=AUTH).status_code == 409
             monkeypatch.setenv("TEACHER_MANAGEMENT_TOKEN", "test-token")
-            assert client.get(path, headers={"Authorization": "Bearer test-token"}).status_code == 401
+            assert (
+                client.get(path, headers={"Authorization": "Bearer test-token"}).status_code == 401
+            )
     finally:
         app.dependency_overrides.clear()
