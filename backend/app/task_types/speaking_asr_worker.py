@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.database import create_database_engine
 from app.evaluation.asr_contract import MODEL, SOURCE, VERSION, valid_parameters
 from app.evaluation.dashscope_asr import DashScopeASR
+from app.evaluation.dashscope_diagnostic import ASROutcomeUnknown
 from app.evaluation.worker import AdapterResult, InputSnapshot, KnownFailure
 from app.media.audio_inspection import AudioTools
 from app.media.recording import Recording
@@ -180,6 +181,7 @@ def execute(engine, work, adapter):
     p = work.requirement["parameters"]
     refs = {"endpoint": f"https://{p['workspace']}.{p['region']}.maas.aliyuncs.com/api/v1"}
     inputs = InputSnapshot(refs=refs, payload={"recording": work.recording})
+    diagnostic = None
     try:
         result = adapter.evaluate(inputs, work.requirement)
         if not isinstance(result, AdapterResult) or not adapter.validate_result(
@@ -200,8 +202,10 @@ def execute(engine, work, adapter):
             raise KnownFailure("ASR_UNCONFIRMED_RESULT")
         status, error = "READY", None
     except KnownFailure as exc:
+        diagnostic = exc.diagnostic
         result, semantic, value, status, error = None, None, None, "FAILED", exc.code
-    except Exception:  # noqa: BLE001 - external outcome may be unknown
+    except Exception as exc:  # noqa: BLE001 - external outcome may be unknown
+        diagnostic = exc.diagnostic if isinstance(exc, ASROutcomeUnknown) else None
         result, semantic, value, status, error = (
             None,
             None,
@@ -224,6 +228,12 @@ def execute(engine, work, adapter):
         ):
             return False
         job.status, job.error_code, job.semantic, job.transcript = status, error, semantic, value
+        if diagnostic is not None:
+            job.diagnostic_history = [
+                *job.diagnostic_history,
+                {"attempt": job.attempts, "status": status, "error_code": error, **diagnostic},
+            ]
+            job.request_id = diagnostic.get("request_id")
         if result is not None:
             job.provider, job.model = result.provider, result.model
             request_id = result.payload.get("request_id")

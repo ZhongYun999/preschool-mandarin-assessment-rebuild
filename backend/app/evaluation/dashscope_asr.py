@@ -2,10 +2,14 @@
 
 import base64
 import os
-import re
 from dataclasses import asdict
 
 from app.evaluation.asr_contract import MODEL, SOURCE, VERSION, recognition_result, valid_parameters
+from app.evaluation.dashscope_diagnostic import (
+    ASROutcomeUnknown,
+    exception_diagnostic,
+    supplier_diagnostic,
+)
 from app.evaluation.source_identity import recording_input
 from app.evaluation.worker import AdapterResult, InputSnapshot, KnownFailure
 from app.media.audio_inspection import AudioError, AudioTools
@@ -132,31 +136,59 @@ class DashScopeASR:
                     max_retries=0,
                     raw=True,
                 )
-        except errors.AuthenticationError:
-            raise KnownFailure("ASR_AUTHENTICATION") from None
+        except errors.AuthenticationError as exc:
+            raise KnownFailure(
+                "ASR_AUTHENTICATION", diagnostic=exception_diagnostic(exc, key)
+            ) from None
         except errors.PermissionDeniedError as exc:
             raise KnownFailure(
-                "ASR_QUOTA" if exc.code in {"Arrearage", "insufficient_quota"} else "ASR_PERMISSION"
+                "ASR_QUOTA"
+                if exc.code in {"Arrearage", "insufficient_quota"}
+                else "ASR_PERMISSION",
+                diagnostic=exception_diagnostic(exc, key),
             ) from None
-        except errors.BadRequestError:
-            raise KnownFailure("ASR_REQUEST_REJECTED") from None
+        except errors.BadRequestError as exc:
+            raise KnownFailure(
+                "ASR_REQUEST_REJECTED", diagnostic=exception_diagnostic(exc, key)
+            ) from None
         except errors.RateLimitError as exc:
             raise KnownFailure(
                 "ASR_QUOTA"
                 if exc.code in {"insufficient_quota", "Throttling.AllocationQuota"}
-                else "ASR_RATE_LIMIT"
+                else "ASR_RATE_LIMIT",
+                diagnostic=exception_diagnostic(exc, key),
             ) from None
         except (errors.APITimeoutError, errors.APIConnectionError):
-            raise RuntimeError("ASR external outcome unknown") from None
+            raise ASROutcomeUnknown() from None
         status = response.status_code
         if status >= 500 or status in (408, 409):
-            raise RuntimeError("ASR external outcome unknown")
+            try:
+                details = response.http_response.json()
+            except ValueError:
+                details = {}
+            details = details if isinstance(details, dict) else {}
+            raise ASROutcomeUnknown(
+                supplier_diagnostic(
+                    code=details.get("code"),
+                    message=details.get("message"),
+                    request_id=details.get("request_id") or getattr(response, "request_id", None),
+                    status=status,
+                    credential=key,
+                )
+            )
         try:
             body = response.http_response.json()
         except ValueError:
             reason = _failure(status, None)
             if reason:
-                raise KnownFailure(reason) from None
+                raise KnownFailure(
+                    reason,
+                    diagnostic=supplier_diagnostic(
+                        request_id=getattr(response, "request_id", None),
+                        status=status,
+                        credential=key,
+                    ),
+                ) from None
             if status >= 500 or status in (408, 409):
                 raise RuntimeError("ASR external outcome unknown") from None
             raise KnownFailure("ASR_INVALID_RESPONSE") from None
@@ -173,8 +205,25 @@ class DashScopeASR:
         if status != 200 or code:
             reason = _failure(status, code)
             if reason:
-                raise KnownFailure(reason)
-            raise RuntimeError("ASR external outcome unknown")
+                raise KnownFailure(
+                    reason,
+                    diagnostic=supplier_diagnostic(
+                        code=code,
+                        message=body.get("message"),
+                        request_id=body.get("request_id") or getattr(response, "request_id", None),
+                        status=status,
+                        credential=key,
+                    ),
+                )
+            raise ASROutcomeUnknown(
+                supplier_diagnostic(
+                    code=code,
+                    message=body.get("message"),
+                    request_id=body.get("request_id"),
+                    status=status,
+                    credential=key,
+                )
+            )
         try:
             choices = body["output"]["choices"]
             if not isinstance(choices, list) or len(choices) != 1:
@@ -213,11 +262,9 @@ class DashScopeASR:
                     and details["text_tokens"] >= 0
                 ):
                     safe_usage[field] = {"text_tokens": details["text_tokens"]}
-        request_id = body.get("request_id") or response.request_id
-        if not isinstance(request_id, str) or not re.fullmatch(
-            r"[A-Za-z0-9_.:-]{1,128}", request_id
-        ):
-            request_id = None
+        request_id = supplier_diagnostic(
+            request_id=body.get("request_id") or response.request_id, credential=key
+        )["request_id"]
         payload = {
             "status": "TEXT" if text.strip() else "NO_TEXT",
             "text": text if text.strip() else None,

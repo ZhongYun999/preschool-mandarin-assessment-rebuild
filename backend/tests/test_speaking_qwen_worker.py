@@ -124,6 +124,112 @@ def test_three_segments_failure_and_explicit_recovery(db, client, flow, monkeypa
         ]
 
 
+def test_formal_asr_persists_failed_execution_diagnostic(db, client, flow, monkeypatch, tmp_path):
+    from app.evaluation.speaking_qwen_adapter import SpeakingASRFailure
+
+    case, tools, derived = setup_case(db, client, flow, monkeypatch, tmp_path, 1)
+    _, _, _, _, _, _, store, ids = case
+    assert prepare(db, ids[0], store, derived, tools)
+
+    class Rejected:
+        def recognize(self, data, params):
+            raise SpeakingASRFailure(
+                "ASR_REQUEST_REJECTED",
+                "req-123",
+                {
+                    "provider_code": "InvalidParameter",
+                    "message": "Invalid audio",
+                    "request_id": "req-123",
+                    "http_status": 400,
+                },
+            )
+
+    operation, token = claim(db, ids[0], lease=timedelta(minutes=1))
+    assert execute(db, operation, token, store, derived, Rejected())
+    with Session(db) as session:
+        attempt = session.get(SpeakingFormalASRAttempt, token)
+        assert attempt.status == "FAILED" and attempt.request_id == "req-123"
+        assert attempt.diagnostic["provider_code"] == "InvalidParameter"
+        assert session.get(EvaluationJob, ids[0]).status == "FAILED"
+
+
+@pytest.mark.parametrize(
+    "message", ["Unsupported audio format", "Authorization: Bearer secret-fixture"]
+)
+def test_formal_adapter_sanitizes_provider_error(message):
+    import dashscope
+    import httpx
+
+    from app.evaluation.speaking_qwen_adapter import SpeakingASRFailure, SpeakingQwenASR
+
+    def factory(**kwargs):
+        return dashscope.Client(
+            **kwargs,
+            http_client=httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda request: httpx.Response(
+                        400,
+                        json={
+                            "code": "InvalidParameter",
+                            "message": message,
+                            "request_id": "request-123",
+                        },
+                    )
+                )
+            ),
+        )
+
+    provider = SpeakingQwenASR(client_factory=factory, key_provider=lambda: "secret-fixture")
+    with pytest.raises(SpeakingASRFailure) as caught:
+        provider.recognize(
+            b"RIFFfixture",
+            {
+                "workspace": "test-workspace",
+                "region": "cn-beijing",
+                "enable_itn": True,
+                "language": "zh",
+            },
+        )
+    assert caught.value.diagnostic["provider_code"] == "InvalidParameter"
+    assert caught.value.diagnostic["http_status"] == 400
+    assert caught.value.diagnostic["request_id"] == "request-123"
+    assert caught.value.diagnostic["message"] == (
+        message if "secret-fixture" not in message else None
+    )
+    assert "secret-fixture" not in str(caught.value.diagnostic)
+
+
+def test_formal_adapter_accepts_missing_error_details():
+    import dashscope
+    import httpx
+
+    from app.evaluation.speaking_qwen_adapter import SpeakingASRFailure, SpeakingQwenASR
+
+    def factory(**kwargs):
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(400, json={"code": "InvalidParameter"})
+        )
+        return dashscope.Client(**kwargs, http_client=httpx.Client(transport=transport))
+
+    provider = SpeakingQwenASR(client_factory=factory, key_provider=lambda: "fixture-key")
+    with pytest.raises(SpeakingASRFailure) as caught:
+        provider.recognize(
+            b"RIFFfixture",
+            {
+                "workspace": "test-workspace",
+                "region": "cn-beijing",
+                "enable_itn": True,
+                "language": "zh",
+            },
+        )
+    assert caught.value.diagnostic == {
+        "provider_code": "InvalidParameter",
+        "message": None,
+        "request_id": None,
+        "http_status": 400,
+    }
+
+
 def test_expired_before_and_after_dispatch(db, client, flow, monkeypatch, tmp_path):
     case, tools, derived = setup_case(db, client, flow, monkeypatch, tmp_path, 1)
     _, _, _, _, _, _, store, ids = case

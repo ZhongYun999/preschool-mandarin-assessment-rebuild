@@ -20,6 +20,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
+from app.evaluation.dashscope_diagnostic import ASROutcomeUnknown
 from app.evaluation.identity import InputIdentityConflict
 from app.evaluation.identity import canonical_json as _json
 from app.evaluation.models import EvaluationDiagnosticEvidence, EvaluationJob, RawEvaluation
@@ -522,8 +523,15 @@ def execute_claim(engine: Engine, claim: Claim) -> bool:
         return _finish(
             engine, claim, status="FAILED", error_code=exc.code, diagnostic=exc.diagnostic
         )
-    except Exception:  # noqa: BLE001 - external outcome may be unknown; do not log private payloads
-        return _finish(engine, claim, status="UNKNOWN", error_code="EXTERNAL_OUTCOME_UNKNOWN")
+    except Exception as exc:  # noqa: BLE001 - external outcome may be unknown; do not log private payloads
+        diagnostic = exc.diagnostic if isinstance(exc, ASROutcomeUnknown) else None
+        return _finish(
+            engine,
+            claim,
+            status="UNKNOWN",
+            error_code="EXTERNAL_OUTCOME_UNKNOWN",
+            diagnostic=diagnostic if isinstance(diagnostic, dict) else None,
+        )
     try:
         if not isinstance(result, AdapterResult) or not isinstance(result.payload, dict):
             raise TypeError("Invalid result")

@@ -6,6 +6,7 @@ import re
 
 from app.evaluation.asr_contract import MODEL
 from app.evaluation.dashscope_asr import _failure
+from app.evaluation.dashscope_diagnostic import exception_diagnostic, supplier_diagnostic
 from app.evaluation.worker import KnownFailure
 
 MAX_DATA_URI_BYTES = 10_000_000
@@ -24,15 +25,18 @@ def _request_id(value):
 
 
 class SpeakingASRFailure(KnownFailure):
-    def __init__(self, code, request_id=None):
-        super().__init__(code)
-        self.request_id = _request_id(request_id)
+    def __init__(self, code, request_id=None, diagnostic=None):
+        super().__init__(code, diagnostic=diagnostic)
+        self.request_id = (
+            diagnostic.get("request_id") if diagnostic is not None else _request_id(request_id)
+        )
 
 
 class SpeakingASRUnknown(RuntimeError):
-    def __init__(self, request_id=None):
+    def __init__(self, request_id=None, diagnostic=None):
         super().__init__("ASR external outcome unknown")
         self.request_id = _request_id(request_id)
+        self.diagnostic = diagnostic
 
 
 class SpeakingQwenASR:
@@ -76,7 +80,9 @@ class SpeakingQwenASR:
                 )
         except errors.AuthenticationError as exc:
             raise SpeakingASRFailure(
-                "ASR_AUTHENTICATION", getattr(exc, "request_id", None)
+                "ASR_AUTHENTICATION",
+                getattr(exc, "request_id", None),
+                exception_diagnostic(exc, key),
             ) from None
         except errors.PermissionDeniedError as exc:
             raise SpeakingASRFailure(
@@ -84,10 +90,13 @@ class SpeakingQwenASR:
                 if exc.code in {"Arrearage", "insufficient_quota"}
                 else "ASR_PERMISSION",
                 getattr(exc, "request_id", None),
+                exception_diagnostic(exc, key),
             ) from None
         except errors.BadRequestError as exc:
             raise SpeakingASRFailure(
-                "ASR_REQUEST_REJECTED", getattr(exc, "request_id", None)
+                "ASR_REQUEST_REJECTED",
+                getattr(exc, "request_id", None),
+                exception_diagnostic(exc, key),
             ) from None
         except errors.RateLimitError as exc:
             raise SpeakingASRFailure(
@@ -95,13 +104,28 @@ class SpeakingQwenASR:
                 if exc.code in {"insufficient_quota", "Throttling.AllocationQuota"}
                 else "ASR_RATE_LIMIT",
                 getattr(exc, "request_id", None),
+                exception_diagnostic(exc, key),
             ) from None
         except (errors.APITimeoutError, errors.APIConnectionError):
             raise SpeakingASRUnknown() from None
         status = response.status_code
-        response_id = _request_id(getattr(response, "request_id", None))
+        response_id = supplier_diagnostic(
+            request_id=getattr(response, "request_id", None), credential=key
+        )["request_id"]
         if status >= 500 or status in (408, 409):
-            raise SpeakingASRUnknown(response_id)
+            try:
+                details = response.http_response.json()
+            except ValueError:
+                details = {}
+            details = details if isinstance(details, dict) else {}
+            diagnostic = supplier_diagnostic(
+                code=details.get("code"),
+                message=details.get("message"),
+                request_id=details.get("request_id") or response_id,
+                status=status,
+                credential=key,
+            )
+            raise SpeakingASRUnknown(diagnostic["request_id"], diagnostic)
         try:
             body = response.http_response.json()
         except ValueError:
@@ -110,15 +134,35 @@ class SpeakingQwenASR:
             ) from None
         if not isinstance(body, dict):
             raise SpeakingASRFailure(_failure(status, None) or "ASR_INVALID_RESPONSE", response_id)
-        response_id = _request_id(body.get("request_id")) or response_id
+        response_id = (
+            supplier_diagnostic(request_id=body.get("request_id"), credential=key)["request_id"]
+            or response_id
+        )
         code = body.get("code")
         if code is not None and not isinstance(code, str):
             raise SpeakingASRFailure("ASR_INVALID_RESPONSE", response_id)
         if status != 200 or code:
             reason = _failure(status, code)
             if reason:
-                raise SpeakingASRFailure(reason, response_id)
-            raise SpeakingASRUnknown(response_id)
+                raise SpeakingASRFailure(
+                    reason,
+                    response_id,
+                    supplier_diagnostic(
+                        code=code,
+                        message=body.get("message"),
+                        request_id=response_id,
+                        status=status,
+                        credential=key,
+                    ),
+                )
+            diagnostic = supplier_diagnostic(
+                code=code,
+                message=body.get("message"),
+                request_id=response_id,
+                status=status,
+                credential=key,
+            )
+            raise SpeakingASRUnknown(response_id, diagnostic)
         try:
             choices = body["output"]["choices"]
             if not isinstance(choices, list) or len(choices) != 1:

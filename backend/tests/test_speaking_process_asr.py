@@ -142,6 +142,46 @@ def test_failure_retry_without_rerecording(db, client, flow, mode):
     assert len(state["speaking"]["segments"]) == 1 and state["speaking"]["checkpoint_b"]
 
 
+def test_failure_diagnostic_survives_authorized_retry(db, client, flow):
+    root, base, h, aid = ready(client, flow)
+    job, item = segment(client, root, base, h, aid, "rec")
+
+    class Rejected(FakeASR):
+        def evaluate(self, inputs, requirement):
+            raise KnownFailure(
+                "ASR_REQUEST_REJECTED",
+                diagnostic={
+                    "provider_code": "InvalidParameter",
+                    "message": "Unsupported audio format",
+                    "request_id": "req-123",
+                    "http_status": 400,
+                },
+            )
+
+    assert execute(db, claim(db, job, REQUIREMENT), Rejected())
+    with Session(db) as s:
+        row = s.get(SpeakingASR, job)
+        assert row.status == "FAILED" and row.request_id == "req-123"
+        assert row.diagnostic_history[0]["provider_code"] == "InvalidParameter"
+    endpoint = base + "/segments/" + item["segment_id"] + "/asr/retry"
+    assert (
+        client.post(
+            endpoint,
+            headers=h,
+            json={
+                "attempt_id": aid,
+                "request_id": "retry",
+                "expected_attempts": 1,
+            },
+        ).status_code
+        == 200
+    )
+    assert execute(db, claim(db, job, REQUIREMENT), FakeASR())
+    with Session(db) as s:
+        row = s.get(SpeakingASR, job)
+        assert row.status == "READY" and len(row.diagnostic_history) == 1
+
+
 def test_worker_competition_and_expired_claim(db, client, flow):
     root, base, h, aid = ready(client, flow)
     job, _ = segment(client, root, base, h, aid, "rec")
