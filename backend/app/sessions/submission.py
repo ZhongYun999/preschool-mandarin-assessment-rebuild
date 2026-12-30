@@ -8,6 +8,7 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -41,9 +42,30 @@ class Playback(Base):
         ),
         CheckConstraint("status IN ('STARTED','COMPLETED','FAILED')", name="ck_playback_status"),
         CheckConstraint(
-            "(audio_id IS NULL) <> (guidance_audio_id IS NULL)", name="ck_playback_resource"
+            "num_nonnulls(audio_id,guidance_audio_id,dialogue_audio_id)=1",
+            name="ck_playback_resource",
+        ),
+        ForeignKeyConstraint(
+            ["attempt_id", "dialogue_turn_id"],
+            ["dialogue_turns.attempt_id", "dialogue_turns.turn_id"],
+            name="fk_playback_dialogue",
+        ),
+        ForeignKeyConstraint(
+            ["dialogue_turn_id", "dialogue_audio_id"],
+            ["dialogue_audio.turn_id", "dialogue_audio.audio_id"],
+            name="fk_playback_dialogue_audio",
+        ),
+        UniqueConstraint("dialogue_turn_id", "dialogue_sequence", name="uq_dialogue_playback_seq"),
+        CheckConstraint(
+            """(dialogue_turn_id IS NULL AND dialogue_audio_id IS NULL AND dialogue_sequence IS NULL)
+           OR (dialogue_turn_id IS NOT NULL AND guidance_audio_id IS NULL AND dialogue_sequence IS NOT NULL AND dialogue_sequence>0
+           AND kind IN ('INITIAL_PROMPT','TECHNICAL_RETRY','USER_REPLAY'))""",
+            name="ck_dialogue_playback",
         ),
     )
+    dialogue_turn_id: Mapped[UUID | None]
+    dialogue_audio_id: Mapped[UUID | None]
+    dialogue_sequence: Mapped[int | None] = mapped_column(BigInteger)
     playback_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
     attempt_id: Mapped[UUID] = mapped_column(ForeignKey("attempts.attempt_id"), nullable=False)
     audio_id: Mapped[UUID | None] = mapped_column(ForeignKey("fixed_audio_requests.audio_id"))
@@ -244,6 +266,8 @@ def completed_replays(rows):
         and row.status == "COMPLETED"
         and row.retry_of_id in originals
         and originals[row.retry_of_id].status == "FAILED"
+        and row.dialogue_turn_id is None
+        and originals[row.retry_of_id].dialogue_turn_id is None
         and (row.audio_id, row.guidance_audio_id)
         == (originals[row.retry_of_id].audio_id, originals[row.retry_of_id].guidance_audio_id)
     }
@@ -353,6 +377,8 @@ def finish_playback(
     )
     if row is None:
         raise ValueError("Playback does not belong to attempt")
+    if row.dialogue_turn_id is not None:
+        raise ValueError("Dialogue receipt requires a turn transaction")
     result = "COMPLETED" if completed else "FAILED"
     if row.status != "STARTED":
         if row.status != result:

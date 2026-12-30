@@ -448,15 +448,15 @@ class DialogueHandler:
             raise ValueError("Missing question audio")
         return self._update(replace(self.state.current, audio_id=audio_id))
 
-    def failed(self, token: Execution, code: str):
+    def failed(self, token: Execution, code: str, *, retry_available: bool = True):
         self._pending(token, token.step)
         if not code.strip() or token.step == Step.RECORD:
             raise ValueError("Expected technical failure")
         if token.step == Step.REPLAY:
             return self._update(self.state.current)
-        if token.retries_left:
+        if token.retries_left and retry_available:
             return self._resume(token, token.retries_left - 1)
-        return replace(self.state, operation=replace(token, error=code))
+        return replace(self.state, operation=replace(token, error=code, retries_left=0))
 
     def retry(self, token: Execution):
         self._require("retry", token.attempt_id)

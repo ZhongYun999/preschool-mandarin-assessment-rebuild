@@ -245,16 +245,11 @@ def test_upgrade_preserves_existing_evaluation_snapshot(db, qa_formal, monkeypat
     from app.evaluation.worker import execute_claim
     from app.main import app
 
-    # This test intentionally creates historical business data at 0025, before
-    # the authentication tables exist. Authentication itself is tested at head.
+    # Playback and Recording now require 0030 columns. Seed the legacy-shaped
+    # snapshot with the current ORM, then read the upgrade baseline at 0025.
     identity = Identity(uuid4(), uuid4(), "historical", "Historical", "admin", "test")
     monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: identity)
 
-    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
-    with db.connect() as c:
-        config.attributes["connection"] = c
-        command.downgrade(config, "0025_llm_provider_config")
-        c.commit()
     f, _, _, sources = qa_formal()
     assert execute_claim(db, claim(db, f, "dashscope-qwen3-asr", sources))
 
@@ -265,6 +260,14 @@ def test_upgrade_preserves_existing_evaluation_snapshot(db, qa_formal, monkeypat
 
     sources[(business.SOURCE, business.VERSION)] = HistoricalAdapter()
     assert execute_claim(db, claim(db, f, business.SOURCE, sources))
+    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    with db.connect() as c:
+        config.attributes["connection"] = c
+        command.downgrade(config, "0025_llm_provider_config")
+        assert (
+            c.scalar(text("SELECT version_num FROM alembic_version")) == "0025_llm_provider_config"
+        )
+        c.commit()
     with Session(db) as s:
         job = s.get(EvaluationJob, f["jobs"][business.SOURCE])
         raw = s.scalar(select(RawEvaluation).where(RawEvaluation.job_id == job.job_id))
@@ -277,6 +280,7 @@ def test_upgrade_preserves_existing_evaluation_snapshot(db, qa_formal, monkeypat
             raw.payload,
         )
         snapshot = job.execution_snapshot
+        assert snapshot == sources[(business.SOURCE, business.VERSION)].snapshot
     with db.connect() as c:
         config.attributes["connection"] = c
         command.upgrade(config, "head")
