@@ -295,9 +295,12 @@ class DialogueStore:
         )
 
     def _persist(self, state: Dialogue) -> Dialogue:
+        current = self.db.get(DialogueOperation, self.attempt_id)
+        if current and current.claim_token is not None:
+            raise ValueError("Dialogue operation belongs to an active worker")
         if state.operation:
             self.db.merge(DialogueOperation(**asdict(state.operation)))
-        elif current := self.db.get(DialogueOperation, self.attempt_id):
+        elif current:
             self.db.delete(current)
         self.db.flush()
         return state
@@ -462,10 +465,18 @@ class DialogueStore:
         row.dialogue_inspection = inspection
         return self._persist(state)
 
-    def recognized(self, token: Execution, recording_id: UUID, result: Recognition):
+    def recognized(
+        self,
+        token: Execution,
+        recording_id: UUID,
+        result: Recognition,
+        *,
+        evidence: dict | None = None,
+    ):
         state = self.load().recognized(token, recording_id, result)
         row = self.db.get(DialogueTurn, token.turn_id)
         row.evidence_id = result.evidence_id
+        row.asr_evidence = evidence
         row.semantic = result.semantic
         row.transcript = result.transcript
         row.reason = result.reason
@@ -521,9 +532,14 @@ class DialogueStore:
         return self._persist(state)
 
     def retry(
-        self, token: Execution, *, store: AudioStore | None = None, request_id: str | None = None
+        self,
+        token: Execution,
+        *,
+        store: AudioStore | None = None,
+        request_id: str | None = None,
+        accept_unknown: bool = False,
     ):
-        state = self.load().retry(token)
+        state = self.load().retry(token, accept_unknown=accept_unknown)
         if token.step in (Step.GUIDE, Step.PLAY):
             if store is None:
                 raise ValueError("Playback recovery needs audio store")

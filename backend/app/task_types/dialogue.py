@@ -38,6 +38,9 @@ class FrozenPrompt:
             raise ValueError("Missing published prompt")
 
 
+UNKNOWN = "EXTERNAL_OUTCOME_UNKNOWN"
+
+
 class Step(StrEnum):
     GUIDE = "PLAYING_GUIDE"
     PLAY = "PLAYING_QUESTION"
@@ -491,14 +494,16 @@ class DialogueHandler:
             raise ValueError("Expected technical failure")
         if token.step == Step.REPLAY:
             return self._update(self.state.current)
-        if token.retries_left and retry_available:
+        if token.retries_left and retry_available and code != UNKNOWN:
             return self._resume(token, token.retries_left - 1)
         return replace(self.state, operation=replace(token, error=code, retries_left=0))
 
-    def retry(self, token: Execution):
+    def retry(self, token: Execution, *, accept_unknown: bool = False):
         self._require("retry", token.attempt_id)
         if token != self.state.operation:
             raise ValueError("Stale retry")
+        if token.error == UNKNOWN and not accept_unknown:
+            raise ValueError("Unknown external outcome requires explicit acknowledgment")
         return self._resume(token, self.automatic_retries)
 
     def _resume(self, token: Execution, retries_left: int):
