@@ -58,12 +58,12 @@ class SpeakingPolicy(Base):
 
 
 def finish_qualification(
-    db, task, attempt, store, *, facts, recordings, help_request, lock_policy=False
+    db, task, attempt, store, *, facts, recordings, help_request, for_submission=False
 ):
     """Read the same submission facts for projection and locked submission."""
 
     query = select(SpeakingPolicy).where(SpeakingPolicy.policy_id == 1)
-    if lock_policy:
+    if for_submission:
         query = query.with_for_update(read=True)
     policy = db.scalar(query.execution_options(populate_existing=True))
     segments = list(
@@ -92,12 +92,24 @@ def finish_qualification(
         reason = "OPERATION_IN_PROGRESS"
     elif not minimum_met:
         reason = "MINIMUM_DURATION_NOT_MET"
-    saved = {r.recording_id: r for r in recordings}
     recognition_by_segment = {
         r.segment_id: r
         for r in db.scalars(select(SpeakingASR).where(SpeakingASR.attempt_id == attempt.attempt_id))
     }
-    manifest = []
+    result = {
+        "segment_rows": segments,
+        "recognition": recognition_by_segment,
+        "total": total,
+        "minimum": minimum,
+        "minimum_met": minimum_met,
+        "eligible": False,
+        "reason": reason,
+    }
+    if reason is not None:
+        return result
+
+    saved = {r.recording_id: r for r in recordings}
+    manifest = [] if for_submission else None
     for segment in segments:
         recording = saved.get(segment.recording_id)
         recognition = recognition_by_segment.get(segment.segment_id)
@@ -106,8 +118,8 @@ def finish_qualification(
             or recording.attempt_id != attempt.attempt_id
             or recording.status != "SAVED"
         ):
-            reason = reason or "RECORDING_UNAVAILABLE"
-            continue
+            result["reason"] = "RECORDING_UNAVAILABLE"
+            return result
         if (
             recognition is None
             or recognition.status != "READY"
@@ -115,12 +127,14 @@ def finish_qualification(
             or recognition.recording_id != recording.recording_id
             or recognition.sha256 != recording.sha256
         ):
-            reason = reason or "ASR_NOT_READY"
-            continue
+            result["reason"] = "ASR_NOT_READY"
+            return result
         try:
             store.verify(recording.storage_ref, recording.sha256)
         except (ValueError, OSError):
-            reason = reason or "RECORDING_UNAVAILABLE"
+            result["reason"] = "RECORDING_UNAVAILABLE"
+            return result
+        if manifest is None:
             continue
         manifest.append(
             {
@@ -135,17 +149,11 @@ def finish_qualification(
                 "asr_status": recognition.status,
             }
         )
-    return {
-        "segment_rows": segments,
-        "recognition": recognition_by_segment,
-        "policy": policy,
-        "total": total,
-        "minimum": minimum,
-        "minimum_met": minimum_met,
-        "eligible": reason is None,
-        "reason": reason,
-        "segments": manifest,
-    }
+    result["eligible"] = True
+    if manifest is not None:
+        result["policy"] = policy
+        result["segments"] = manifest
+    return result
 
 
 def submit_speaking(db, *, session_id, session_task_id, attempt_id, finish_request_id, store):
@@ -175,7 +183,7 @@ def submit_speaking(db, *, session_id, session_task_id, attempt_id, finish_reque
         facts=facts,
         recordings=recordings,
         help_request=active_help(db, attempt_id),
-        lock_policy=True,
+        for_submission=True,
     )
     if not qualification["eligible"]:
         raise ValueError(qualification["reason"])
