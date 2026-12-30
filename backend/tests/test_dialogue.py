@@ -33,7 +33,7 @@ def handler(state, retries=0, *, session="IN_PROGRESS", status="OPEN", current=N
 
 
 def play(state, replay=False):
-    return handler(state).play(state.current.turn_id, uuid4(), replay=replay)
+    return handler(state).play(state.current.turn_id, replay=replay)
 
 
 def deliver(state):
@@ -41,7 +41,7 @@ def deliver(state):
 
 
 def record(state):
-    return handler(state).record(state.current.turn_id, uuid4())
+    return handler(state).record(state.current.turn_id)
 
 
 def stop(state, retries=0):
@@ -49,7 +49,7 @@ def stop(state, retries=0):
 
 
 def save(state, retries=0):
-    return handler(state, retries).saved(state.operation, state.operation.operation_id, AUDIO)
+    return handler(state, retries).saved(state.operation, state.operation.media_id, AUDIO)
 
 
 def recognize(state, result=None, retries=0):
@@ -85,15 +85,15 @@ def test_serial_history_and_explicit_finish(target):
         assert handler(state).allowed_actions == {"play", "restart"}
         playing = play(state)
         waiting = deliver(playing)
-        assert waiting.current.initial.playback_id == playing.operation.operation_id
+        assert waiting.current.initial == playing.operation.media_id
         assert handler(waiting).allowed_actions == {"record", "replay", "restart"}
         recording = record(waiting)
-        assert handler(recording).allowed_actions == {"stop", "restart"}
+        assert handler(recording).allowed_actions == {"stop", "release_lost_recording", "restart"}
         saving = stop(recording)
         assert saving.current.answer is None
         saved = save(saving)
         assert saved.completed_rounds == index
-        ids.append((turn.turn_id, recording.operation.operation_id))
+        ids.append((turn.turn_id, recording.operation.media_id))
         for unfinished in (state, playing, waiting, recording, saving, saved):
             with pytest.raises(ValueError):
                 handler(unfinished).request_finish(state.attempt_id)
@@ -112,7 +112,8 @@ def test_serial_history_and_explicit_finish(target):
             ],
         }
         state = handler(state).generated(token, NEXT)
-        assert state.current.advance == token
+        assert state.current.advance.previous_turn_id == token.turn_id
+        assert state.current.advance.generation == token.generation
         assert state.current.audio_id is None
         assert state.completed_rounds == index + 1
         assert handler(state).generated(token, '{"next_question":"changed"}') is state
@@ -154,7 +155,7 @@ def test_delivery_and_replay_receipts():
         with pytest.raises(ValueError):
             play(blocked, True)
     recovered = retry(error)
-    assert recovered.operation.operation_id == playing.operation.operation_id
+    assert recovered.operation.media_id != playing.operation.media_id
     with pytest.raises(ValueError):
         handler(recovered).delivered(playing.operation)
     waiting = deliver(recovered)
@@ -166,17 +167,17 @@ def test_delivery_and_replay_receipts():
     failed = fail(replay)
     assert failed.current.initial == waiting.current.initial
     assert failed.replay_count == 0
-    assert handler(failed).allowed_actions == {"restart", "retry_replay", "replay", "record"}
+    assert failed == waiting
+    assert handler(failed).allowed_actions == {"restart", "replay", "record"}
     assert record(failed).phase == Step.RECORD
-    recovery = handler(failed).retry_replay(failed.current.failed_replays[-1])
-    assert recovery.operation.operation_id == replay.operation.operation_id
+    with pytest.raises(ValueError):
+        handler(failed).retry(replay.operation)
+    recovery = play(failed, True)
+    assert recovery.operation.media_id != replay.operation.media_id
     with pytest.raises(ValueError):
         handler(recovery).delivered(replay.operation)
     once = deliver(recovery)
     assert handler(once).delivered(recovery.operation) is once
-    assert (
-        handler(once).play(once.current.turn_id, replay.operation.operation_id, replay=True) is once
-    )
     assert once.replay_count == 1
     twice = deliver(play(once, True))
     assert twice.replay_count == 2
@@ -200,8 +201,8 @@ def test_save_asr_and_silence_are_distinct():
             )
     resumed = retry(fail(saving))
     with pytest.raises(ValueError):
-        handler(resumed).saved(saving.operation, saving.operation.operation_id, AUDIO)
-    rid = saving.operation.operation_id
+        handler(resumed).saved(saving.operation, saving.operation.media_id, AUDIO)
+    rid = saving.operation.media_id
     for audio in (
         replace(AUDIO, byte_length=0),
         replace(AUDIO, has_audio=False),
@@ -259,8 +260,9 @@ def test_bounded_generation_and_recovery_of_frozen_question(bad):
     first = state.operation
     automatic = handler(state).generated(first, bad)
     assert automatic.operation.retries_left == 0
-    assert automatic.operation.execution_id != first.execution_id
-    assert automatic.operation.operation_id == first.operation_id
+    assert automatic.operation.generation != first.generation
+    assert automatic.operation.turn_id == first.turn_id
+    assert automatic.operation.step == first.step == Step.ADVANCE
     assert handler(automatic).allowed_actions == {"restart"}
     with pytest.raises(ValueError):
         handler(automatic).generated(first, NEXT)
@@ -289,9 +291,14 @@ def test_bounded_generation_and_recovery_of_frozen_question(bad):
     assert waiting.current.audio_id == audio
     assert waiting.current.question == "new?"
     with pytest.raises(ValueError):
-        handler(waiting).record(state.current.turn_id, uuid4())
+        handler(waiting).record(state.current.turn_id)
     with pytest.raises(ValueError):
-        handler(waiting).record(waiting.current.turn_id, saved.current.answer.recording_id)
+        replace(
+            waiting,
+            operation=replace(
+                record(waiting).operation, media_id=saved.current.answer.recording_id
+            ),
+        )
     assert recognize(save(stop(record(waiting)))).phase == "READY_TO_FINISH"
 
 
@@ -343,7 +350,7 @@ def test_restore_rejects_broken_chain_and_missing_operations():
     for turns in (
         (first, first),
         (first, replace(last, advance=None)),
-        (first, replace(last, advance=replace(last.advance, attempt_id=uuid4()))),
+        (first, replace(last, advance=replace(last.advance, previous_turn_id=uuid4()))),
         (replace(first, initial=None), last),
         (replace(first, question="changed"), last),
         (first, replace(last, answer=first.answer)),
@@ -366,27 +373,32 @@ def test_restore_rejects_broken_chain_and_missing_operations():
     )
 
 
-def test_independent_replay_retries_cannot_count_late_receipts():
+def test_failed_replays_are_released_and_late_results_cannot_count():
     waiting = deliver(play(start()))
-    first = fail(play(waiting, True))
-    old = first.current.failed_replays[-1]
-    second = fail(play(first, True))
-    other = second.current.failed_replays[-1]
-    pending = handler(second).retry_replay(old)
-    failed_again = fail(pending)
+    first = play(waiting, True)
+    second = play(fail(first), True)
+    pending = play(fail(second), True)
+    done = deliver(pending)
+    for old in (first.operation, second.operation):
+        for state in (pending, done):
+            with pytest.raises(ValueError):
+                handler(state).delivered(old)
+            with pytest.raises(ValueError):
+                handler(state).failed(old, "TIMEOUT")
+    for state in (pending, done):
+        assert (
+            handler(state).play(state.current.turn_id, pending.operation.media_id, replay=True)
+            is state
+        )
+        for stale in (first.operation.media_id, second.operation.media_id, state.current.initial):
+            with pytest.raises(ValueError):
+                handler(state).play(state.current.turn_id, stale, replay=True)
+    assert done.current.replays == (pending.operation.media_id,)
+    assert handler(done).delivered(pending.operation) is done
     with pytest.raises(ValueError):
-        handler(failed_again).retry_replay(old)
-    other_done = deliver(handler(failed_again).retry_replay(other))
-    assert other_done.replay_count == 1
-    assert "retry_replay" in handler(other_done).allowed_actions
-    final = handler(other_done).retry_replay(failed_again.current.failed_replays[-1])
+        replace(done, operation=pending.operation)
     with pytest.raises(ValueError):
-        handler(final).delivered(pending.operation)
-    done = deliver(final)
-    assert done.replay_count == 2
-    assert "retry_replay" not in handler(done).allowed_actions
-    with pytest.raises(ValueError):
-        handler(done).play(done.current.turn_id, done.current.initial.playback_id, replay=True)
+        handler(done).delivered(replace(pending.operation, step=Step.PLAY))
 
 
 def test_dynamic_playback_uses_the_same_audio_after_recovery():
@@ -398,10 +410,10 @@ def test_dynamic_playback_uses_the_same_audio_after_recovery():
     pending = play(waiting, True)
     assert pending.current.audio_id == dynamic_audio
     assert pending.current.audio_id != ready.prompt.audio_id
-    assert (
-        handler(pending).play(pending.current.turn_id, pending.operation.operation_id, replay=True)
-        is pending
-    )
+    with pytest.raises(ValueError):
+        play(pending, True)
+    pending = play(fail(pending), True)
+    assert pending.current.audio_id == dynamic_audio
     with pytest.raises(ValueError):
         handler(pending).delivered(replace(pending.operation, attempt_id=uuid4()))
     completed = deliver(pending)
@@ -425,11 +437,9 @@ def test_all_silent_rounds_remain_eligible_without_fabricated_transcripts():
     assert len({t.answer.recognition.evidence_id for t in manifest.turns}) == 2
 
 
-@pytest.mark.parametrize("successful", [True, False])
 @pytest.mark.parametrize("historical", [False, True])
-def test_restore_requires_initial_before_any_replay(successful, historical):
-    replay = play(deliver(play(start())), replay=True)
-    state = deliver(replay) if successful else fail(replay)
+def test_restore_requires_initial_before_any_replay(historical):
+    state = deliver(play(deliver(play(start())), replay=True))
     if historical:
         advance = recognize(save(stop(record(state))))
         state = handler(advance).generated(advance.operation, NEXT)
@@ -444,32 +454,84 @@ def test_restore_requires_initial_before_any_replay(successful, historical):
         {"attempt_id": uuid4()},
         {"turn_id": uuid4()},
         {"step": Step.PLAY},
-        {"error": None},
+        {"error": "TIMEOUT"},
         {"error": " "},
+        {"retries_left": 1},
     ],
 )
-@pytest.mark.parametrize("historical", [False, True])
-def test_restore_checks_failed_replay_owner_and_failure(change, historical):
-    state = fail(play(deliver(play(start())), replay=True))
-    failed = state.current.failed_replays[0]
-    if historical:
-        advance = recognize(save(stop(record(state))))
-        state = handler(advance).generated(advance.operation, NEXT)
-    broken = replace(state.turns[0], failed_replays=(replace(failed, **change),))
+def test_restore_checks_pending_replay_owner_and_phase(change):
+    state = play(deliver(play(start())), replay=True)
     with pytest.raises(ValueError):
-        replace(state, turns=(broken, *state.turns[1:]))
+        replace(state, operation=replace(state.operation, **change))
 
 
-def test_restored_retry_success_keeps_history_and_counts_once():
-    state = fail(play(deliver(play(start())), replay=True))
-    restored = replace(state)
-    failed = restored.current.failed_replays[0]
-    assert "retry_replay" in handler(restored).allowed_actions
-    retrying = handler(restored).retry_replay(failed)
-    done = replace(deliver(retrying))
-    assert "retry_replay" not in handler(done).allowed_actions
-    assert handler(done).delivered(retrying.operation) is done
-    advance = recognize(save(stop(record(done))))
-    second = replace(handler(advance).generated(advance.operation, NEXT))
-    assert second.turns[0].failed_replays == (failed,)
-    assert second.replay_count == 1
+@pytest.mark.parametrize("stage", ["recording", "uploading", "failed"])
+def test_explicit_lost_recording_release_preserves_dynamic_turn_and_history(stage):
+    advance = recognize(save(stop(record(deliver(play(start()))))))
+    tts = handler(advance).generated(advance.operation, NEXT)
+    ready = handler(tts).synthesized(tts.operation, uuid4())
+    waiting = deliver(play(deliver(play(ready)), True))
+    recording = record(waiting)
+    saving = stop(recording)
+    lost = replace({"recording": recording, "uploading": saving, "failed": fail(saving)}[stage])
+    assert lost.operation.media_id == recording.operation.media_id
+    assert "release_lost_recording" in handler(lost).allowed_actions
+    for blocked in (
+        handler(lost, session="INPUT_CLOSED"),
+        handler(lost, current=uuid4()),
+        handler(lost, status="ABANDONED"),
+    ):
+        with pytest.raises(ValueError):
+            blocked.release_lost_recording(lost.operation)
+    released = handler(lost).release_lost_recording(lost.operation)
+    assert released == waiting
+    fresh = record(released)
+    assert fresh.operation.media_id != lost.operation.media_id
+    uploading = stop(fresh)
+    accepted = save(uploading)
+    finished = recognize(accepted)
+    for state in (released, fresh, uploading, accepted, fail(accepted), finished):
+        with pytest.raises(ValueError):
+            handler(state).release_lost_recording(lost.operation)
+        with pytest.raises(ValueError):
+            handler(state).saved(saving.operation, saving.operation.media_id, AUDIO)
+    assert "release_lost_recording" not in handler(accepted).allowed_actions
+    assert finished.current.answer.recording_id == fresh.operation.media_id
+    assert finished.turns[0] == waiting.turns[0]
+    assert finished.replay_count == 1
+    assert handler(finished).request_finish(finished.attempt_id) == finished
+    prompt = handler(lost).request_restart(lost.attempt_id)
+    restarted = stop(record(deliver(play(Dialogue.start(uuid4(), prompt)))))
+    with pytest.raises(ValueError):
+        handler(restarted).saved(saving.operation, saving.operation.media_id, AUDIO)
+
+
+def test_refresh_and_repeated_recovery_preserve_budget_and_checkpoint():
+    state = start()
+    playing = play(state)
+    playing = retry(fail(playing), retries=1)
+    automatic = fail(playing)
+    assert automatic.operation.retries_left == 0
+    assert automatic.current == state.current
+    with pytest.raises(ValueError):
+        handler(automatic).delivered(playing.operation)
+    saving = stop(record(deliver(automatic)), retries=1)
+    for checkpoint in (saving, save(saving, retries=1)):
+        exhausted = fail(checkpoint)
+        assert exhausted.operation.retries_left == 0
+        stopped = handler(replace(exhausted), retries=5).failed(exhausted.operation, "ERROR")
+        for _ in range(3):
+            assert stopped.phase == "RECOVERABLE_ERROR"
+            assert stopped.turns == checkpoint.turns
+            resumed = retry(stopped)
+            assert resumed.operation.turn_id == checkpoint.current.turn_id
+            assert resumed.operation.step == checkpoint.operation.step
+            assert resumed.operation.generation > stopped.operation.generation
+            with pytest.raises(ValueError):
+                handler(resumed).failed(checkpoint.operation, "LATE")
+            stopped = fail(resumed)
+        assert handler(stopped).request_restart(stopped.attempt_id) == state.prompt
+        if checkpoint is saving:
+            assert save(retry(stopped)).current.answer.recording_id == saving.operation.media_id
+        else:
+            assert recognize(retry(stopped)).completed_rounds == 1
