@@ -30,6 +30,7 @@
 
 - **显式重做：**一旦新 Attempt 已开始，旧 Submission 退出该题当前有效候选；新 Attempt 未正式提交就视为未完成。不能根据早期总体报告“保留旧有效提交”的表述做兜底；以 SW1.1 与题型专项为准。
 - **Speaking / Dialogue 显式重做许可：**高级模式的显式整题重做是独立的原子替换事件；Session `IN_PROGRESS` 且身份及事务校验通过时，无需等待旧录音、ASR、LLM、TTS 或播放。保留旧事实并隔离迟到结果；同请求幂等、过期请求不得废弃新 Attempt。公共 HTTP 重做请求须显式提供 `expected_attempt_id`，详见 [C1.0](design/VNEXT_CROSS_MODULE_IMPLEMENTATION_CONTRACT_C1.0.md) 和 [SW1.1](design/VNEXT_SESSION_WORKER_LIFECYCLE_SW1.1.md)，题型规则见 [Speaking v1.1](design/VNEXT_SPEAKING_STATE_MACHINE_DESIGN_v1.1.md) 与 [Dialogue v1.0](design/VNEXT_DIALOGUE_STATE_MACHINE_DESIGN_v1.0.md)。
+- **作答过程单层可靠断点恢复（ARCH-POLICY-01）：**所有题型按最近服务端可靠事实恢复，同一断点可显式重试；主动重播失败后解除占用并按当前合法目标重新发起，不逐条恢复历史失败重播。录音丢失且回答未可靠保存时可显式解除占用并用新身份重录；已确认事实和迟到结果隔离规则保留。自动技术重试预算不因刷新重置。详见 [ST1.0](design/VNEXT_SIMPLE_TASK_STATE_MACHINES_ST1.0.md)、[Speaking v1.1](design/VNEXT_SPEAKING_STATE_MACHINE_DESIGN_v1.1.md)、[Dialogue v1.0](design/VNEXT_DIALOGUE_STATE_MACHINE_DESIGN_v1.0.md)、[C1.0](design/VNEXT_CROSS_MODULE_IMPLEMENTATION_CONTRACT_C1.0.md) 和 [SW1.1](design/VNEXT_SESSION_WORKER_LIFECYCLE_SW1.1.md)。这是对这些现行版本的定点修订，描述目标设计，当前实现可能尚未同步；不改变提交后评价、收费结果未知保护及结算合同。
 - **结算输入关闭：**`INPUT_CLOSED` 成功后，不存在恢复儿童操作或撤回的正常业务路径；后台可以继续评分、复核和正式结果固化。
 - **评分插件双阶段：**插件不是一个同时执行所有步骤的单一 `calculate()`；单题转换结果先落库，人工复核只覆盖采用分，整卷汇总算法允许再次运行。详见 S1.0。
 - **评测源按需调度：**评分插件声明所需原始评价；不需要开放题 ISE 时，不应产生 ISE 请求；旧系统的普通话规范评测旁路不能擅自触发。详见 E1.0。
@@ -50,6 +51,7 @@
 4. 正式结果的原子可见性、复核修订后整卷算法再计算的版本控制与审计字段。
 5. 普通新建试卷草稿遇到题库新 revision 时是否自动更新、已发布且无引用的试卷是否允许物理删除等尚未确认细节。
 6. 需要开放题 ISE 时的参考文本/类别策略尚需供应商能力验证，不得直接假设 ASR 文本回填 ISE 合法可靠。
+7. Session 终止的授权、生命周期及已关闭输入的处理待专项确认；现场人工处理不改变 `INPUT_CLOSED` 不可撤回。
 
 ## 文档维护与后续实施
 
