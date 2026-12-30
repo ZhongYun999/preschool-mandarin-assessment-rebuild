@@ -29,6 +29,7 @@ class FrozenPrompt:
     audio_id: UUID
     target_rounds: int
     ai_followup_scope: str | None
+    guide_audio_id: UUID | None = None
 
     def __post_init__(self):
         if type(self.target_rounds) is not int or self.target_rounds <= 0:
@@ -38,6 +39,7 @@ class FrozenPrompt:
 
 
 class Step(StrEnum):
+    GUIDE = "PLAYING_GUIDE"
     PLAY = "PLAYING_QUESTION"
     REPLAY = "REPLAYING_QUESTION"
     RECORD = "RECORDING_ANSWER"
@@ -62,7 +64,7 @@ class Execution:
     def __post_init__(self):
         if type(self.generation) is not int or self.generation < 0:
             raise ValueError("Invalid operation identity")
-        needs_media = self.step in (Step.PLAY, Step.REPLAY, Step.RECORD, Step.SAVE)
+        needs_media = self.step in (Step.GUIDE, Step.PLAY, Step.REPLAY, Step.RECORD, Step.SAVE)
         if needs_media != (self.media_id is not None) or (
             needs_media and not isinstance(self.media_id, UUID)
         ):
@@ -161,6 +163,15 @@ class Dialogue:
     prompt: FrozenPrompt
     turns: tuple[Turn, ...]
     operation: Execution | None = None
+    guide_playback_id: UUID | None = None
+
+    @property
+    def guide_complete(self):
+        return self.prompt.guide_audio_id is None or self.guide_playback_id is not None
+
+    @property
+    def delivery_audio_id(self):
+        return self.current.audio_id if self.guide_complete else self.prompt.guide_audio_id
 
     def __post_init__(self):
         if not self.turns or len(self.turns) > self.prompt.target_rounds:
@@ -178,6 +189,12 @@ class Dialogue:
         if len(set(recordings)) != len(recordings):
             raise ValueError("Recording reused across turns")
         delivered = [d for t in self.turns for d in (t.initial, *t.replays) if d]
+        if self.guide_playback_id is not None:
+            if not self.prompt.guide_audio_id or not isinstance(self.guide_playback_id, UUID):
+                raise ValueError("Unexpected guide receipt")
+            delivered.append(self.guide_playback_id)
+        if not self.guide_complete and (first.initial or len(self.turns) > 1):
+            raise ValueError("Missing guide delivery")
         if len(set(delivered)) != len(delivered):
             raise ValueError("Duplicate playback receipt")
         for turn in self.turns:
@@ -203,14 +220,16 @@ class Dialogue:
         op = self.operation
         if op and (op.attempt_id != self.attempt_id or op.turn_id != turn.turn_id):
             raise ValueError("Operation outside current turn")
-        if op and op.step in (Step.PLAY, Step.REPLAY) and op.media_id in delivered:
+        if op and op.step in (Step.GUIDE, Step.PLAY, Step.REPLAY) and op.media_id in delivered:
             raise ValueError("Playback already delivered")
         if op and op.step in (Step.RECORD, Step.SAVE) and op.media_id in recordings:
             raise ValueError("Recording already accepted")
         if not turn.audio_id:
             valid = not turn.initial and not turn.answer and op and op.step == Step.TTS
         elif not turn.initial:
-            valid = not turn.answer and (not op or op.step == Step.PLAY)
+            valid = not turn.answer and (
+                not op or op.step == (Step.PLAY if self.guide_complete else Step.GUIDE)
+            )
         elif not turn.answer:
             valid = not op or op.step in (Step.REPLAY, Step.RECORD, Step.SAVE)
         elif not turn.answer.recognition:
@@ -284,7 +303,7 @@ class DialogueHandler:
         if self.access.attempt_status != "OPEN":
             return frozenset()
         normal = {
-            "QUESTION_READY": {"play"},
+            "QUESTION_READY": {"play" if self.state.guide_complete else "guide"},
             "WAITING_ANSWER": {"replay", "record"},
             Step.RECORD: {"stop"},
             "RECOVERABLE_ERROR": {"retry"},
@@ -299,14 +318,15 @@ class DialogueHandler:
         if expected_attempt_id != self.state.attempt_id or action not in self.allowed_actions:
             raise ValueError("Stale or unavailable dialogue action")
 
+    @property
+    def pending_result(self) -> Execution | None:
+        op = self.state.operation
+        if self._current and self.access.attempt_status == "OPEN" and op and not op.stopped:
+            return op
+        return None
+
     def _pending(self, token: Execution, step: Step):
-        if (
-            not self._current
-            or self.access.attempt_status != "OPEN"
-            or token != self.state.operation
-            or token.step != step
-            or token.stopped
-        ):
+        if token is None or token != self.pending_result or token.step != step:
             raise ValueError("Stale or unexpected dialogue result")
 
     def _update(self, turn: Turn, step: Step | None = None, identity: UUID | None = None):
@@ -326,24 +346,41 @@ class DialogueHandler:
         )
         return replace(self.state, turns=(*turns, turn), operation=operation)
 
-    def play(self, turn_id: UUID, playback_id: UUID | None = None, *, replay: bool):
+    def play(
+        self, turn_id: UUID, playback_id: UUID | None = None, *, replay: bool, guide: bool = False
+    ):
         """A known Playback ID is a retransmission, never a new start."""
         if turn_id != self.state.current.turn_id:
             raise ValueError("Invalid playback turn")
         turn = self.state.current
-        step = Step.REPLAY if replay else Step.PLAY
+        if guide and replay:
+            raise ValueError("Guide cannot be replayed")
+        step = Step.GUIDE if guide else Step.REPLAY if replay else Step.PLAY
         if playback_id is not None:
             op = self.state.operation
             if op and op.step == step and op.media_id == playback_id:
                 return self.state
-            if turn.delivered(step, playback_id):
+            if (
+                (playback_id == self.state.guide_playback_id and self.state.current_round == 1)
+                if guide
+                else turn.delivered(step, playback_id)
+            ):
                 return self.state
             raise ValueError("Stale playback")
-        self._require("replay" if replay else "play", self.state.attempt_id)
+        self._require("guide" if guide else "replay" if replay else "play", self.state.attempt_id)
         return self._update(turn, step, uuid4())
 
     def delivered(self, token: Execution):
         """Consume only a verified complete receipt. Interruptions go through failed()."""
+        if token.step == Step.GUIDE:
+            if (
+                token.attempt_id == self.state.attempt_id
+                and token.turn_id == self.state.turns[0].turn_id
+                and token.media_id == self.state.guide_playback_id
+            ):
+                return self.state
+            self._pending(token, Step.GUIDE)
+            return replace(self.state, guide_playback_id=token.media_id, operation=None)
         if token.step not in (Step.PLAY, Step.REPLAY):
             raise ValueError("Expected playback")
         turn = self.state.current
@@ -468,7 +505,7 @@ class DialogueHandler:
         # Each technical playback has its own Playback row. Upload keeps its Recording.
         resumed = replace(
             token,
-            media_id=uuid4() if token.step == Step.PLAY else token.media_id,
+            media_id=uuid4() if token.step in (Step.GUIDE, Step.PLAY) else token.media_id,
             generation=token.generation + 1,
             retries_left=retries_left,
             error=None,

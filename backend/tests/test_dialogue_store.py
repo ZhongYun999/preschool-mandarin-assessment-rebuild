@@ -37,13 +37,14 @@ QUESTION = "First? Full prompt!"
 
 
 class Flow:
-    def __init__(self, db, bank, tmp_path, target):
+    def __init__(self, db, bank, tmp_path, target, guide=None):
         revision = write(
             db,
             bank,
             replace(
                 CONTENT,
                 task_type="dialogue",
+                guide_text=guide,
                 target_rounds=target,
                 prompt_text=QUESTION,
                 ai_followup_scope="scope",

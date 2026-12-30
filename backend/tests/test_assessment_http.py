@@ -565,7 +565,7 @@ def test_teacher_can_create_session_and_issue_credential(db, client, setup_api):
     )
 
 
-def test_unregistered_dialogue_has_no_assessment_actions(db, bank, client, tmp_path, monkeypatch):
+def test_dialogue_has_only_implemented_assessment_actions(db, bank, client, tmp_path, monkeypatch):
     from test_fixed_audio import Synth, published
 
     from app.media.fixed_audio import prepare_audio
@@ -582,16 +582,18 @@ def test_unregistered_dialogue_has_no_assessment_actions(db, bank, client, tmp_p
     root = f"/assessment/sessions/{sid}"
     qa, dialogue = client.get(root, headers=headers).json()["tasks"]
     assert qa["task_type"] == "qa" and qa["allowed_actions"] == ["START_ATTEMPT"]
-    assert dialogue["task_type"] == "dialogue" and not dialogue["allowed_actions"]
+    assert dialogue["task_type"] == "dialogue" and dialogue["allowed_actions"] == ["START_ATTEMPT"]
     url = root + "/tasks/" + dialogue["session_task_id"]
-    assert client.get(url + "/content", headers=headers).status_code == 404
-    assert client.post(url + "/attempt", headers=headers).status_code == 409
+    assert client.get(url + "/content", headers=headers).json()["target_rounds"] == 4
+    aid = client.post(url + "/attempt", headers=headers).json()["attempt_id"]
+    state = client.get(root, headers=headers).json()["tasks"][1]
+    assert state["allowed_actions"] == ["START_INITIAL_PROMPT", "REDO_ATTEMPT"]
+    assert client.post(url + "/submissions/dialogue", headers=headers, json={}).status_code == 404
     assert (
         client.post(
-            url + "/redo",
+            url + "/submissions/instruction",
             headers=headers,
-            json={"redo_request_id": "redo", "expected_attempt_id": None},
+            json={"attempt_id": aid, "submit_request_id": "wrong", "selected_choice_id": "A"},
         ).status_code
         == 409
     )
-    assert client.get(url + "/attempt", headers=headers).json()["attempt"] is None

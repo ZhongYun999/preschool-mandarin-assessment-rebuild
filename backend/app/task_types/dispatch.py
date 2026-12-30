@@ -3,7 +3,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from app.task_types import simple_recording, speaking, speaking_playback
+from app.task_types import dialogue_assessment, simple_recording, speaking, speaking_playback
 
 
 @dataclass(frozen=True)
@@ -21,6 +21,9 @@ _simple = RecordingActions(
     False,
 )
 RECORDINGS = {
+    "dialogue": RecordingActions(
+        dialogue_assessment.start, dialogue_assessment.cancel, dialogue_assessment.save, True
+    ),
     "qa": _simple,
     "repetition": _simple,
     "speaking": RecordingActions(speaking.start, speaking.cancel, speaking.save, True),
@@ -31,7 +34,8 @@ _SIMPLE_SUBMIT = {
     "qa": "SUBMIT_QA",
     "repetition": "SUBMIT_REPETITION",
 }
-SUPPORTED = {*_SIMPLE_SUBMIT, "speaking"}
+STANDARD_PLAYBACK = {*_SIMPLE_SUBMIT, "speaking"}
+SUPPORTED = STANDARD_PLAYBACK | {"dialogue"}
 
 
 def recording_actions(task_type):

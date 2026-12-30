@@ -24,7 +24,7 @@ from app.media.fixed_audio import AudioStore
 from app.media.recording import Recording
 from app.media.recording_store import RecordingStore
 from app.sessions.assessment_session import AssessmentSession, Attempt
-from app.task_types import speaking, speaking_recovery
+from app.task_types import dialogue_assessment, speaking, speaking_recovery
 from app.task_types.dispatch import RECORDINGS, recording_actions
 from app.task_types.qa import submit_qa
 from app.task_types.repetition import submit_repetition
@@ -47,6 +47,7 @@ audio_store = Depends(get_audio_store)
 
 
 class RecordingStart(BaseModel):
+    turn_id: UUID | None = None
     model_config = ConfigDict(extra="forbid")
     attempt_id: UUID
     request_id: str = Field(min_length=1, pattern=r"\S")
@@ -206,6 +207,7 @@ def retry_asr(
 
 def view(row, session_id, task_id):
     return {
+        **({"turn_id": row.dialogue_turn_id} if row.dialogue_turn_id else {}),
         "recording_id": row.recording_id,
         "attempt_id": row.attempt_id,
         "request_id": row.request_id,
@@ -231,7 +233,12 @@ def begin_recording(
         _, _, revision = task_row(db, session_id, task_id)
         try:
             action = recording_actions(revision.task_type).start
-            row = action(db, session_id=session_id, session_task_id=task_id, **body.model_dump())
+            if body.turn_id and revision.task_type != "dialogue":
+                raise ValueError("Unexpected turn")
+            params = body.model_dump(
+                exclude={"turn_id"} if revision.task_type != "dialogue" else set()
+            )
+            row = action(db, session_id=session_id, session_task_id=task_id, **params)
             return view(row, session_id, task_id)
         except ValueError as exc:
             conflict(exc)
@@ -281,7 +288,16 @@ def _preflight_upload(db, session_id, task_id, attempt_id, recording_id):
             or row.status not in ("STARTED", "SAVED")
         ):
             raise HTTPException(409, "Recording is not available for upload")
-        return RECORDINGS[revision.task_type].inspect_audio, row.sha256
+        expected = None
+        if revision.task_type == "dialogue" and row.status == "STARTED":
+            repo = dialogue_assessment.repository(db, session_id, task_id, attempt_id)
+            try:
+                expected = repo.operation()
+            except ValueError as exc:
+                conflict(exc)
+            if not expected or expected.media_id != recording_id or expected.stopped:
+                raise HTTPException(409, "Stale upload")
+        return RECORDINGS[revision.task_type].inspect_audio, row.sha256, expected
 
 
 def _persist_upload(
@@ -296,6 +312,7 @@ def _persist_upload(
     media_type,
     store,
     audio_info,
+    expected_operation,
 ):
     with db.begin():
         db.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
@@ -306,6 +323,8 @@ def _persist_upload(
             extra = (
                 {"duration_seconds": audio_info.duration_seconds} if handler.inspect_audio else {}
             )
+            if revision.task_type == "dialogue":
+                extra = {"audio_info": audio_info, "expected_operation": expected_operation}
             row = handler.save(
                 db,
                 session_id=session_id,
@@ -338,7 +357,7 @@ async def upload(
     media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if not re.fullmatch(r"audio/[a-z0-9][a-z0-9!#$&^_.+\-]*", media_type):
         raise HTTPException(422, "An audio media type is required")
-    needs_inspection, existing_digest = await run_in_threadpool(
+    needs_inspection, existing_digest, expected_operation = await run_in_threadpool(
         _preflight_upload, db, session_id, task_id, attempt_id, recording_id
     )
     digest = hashlib.sha256()
@@ -407,6 +426,7 @@ async def upload(
             media_type,
             store,
             audio_info,
+            expected_operation,
         )
     finally:
         path.unlink(missing_ok=True)
@@ -455,7 +475,11 @@ def recording_content(
             Recording.status == "SAVED",
         )
     )
-    if revision.task_type not in RECORDINGS or row is None:
+    if (
+        revision.task_type not in RECORDINGS
+        or row is None
+        or (revision.task_type == "dialogue" and row.attempt_id != task.current_attempt_id)
+    ):
         raise HTTPException(404, "Recording not found")
     try:
         data = store.read(row.storage_ref, row.sha256)

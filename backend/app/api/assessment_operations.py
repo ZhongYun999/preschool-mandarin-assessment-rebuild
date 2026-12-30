@@ -17,9 +17,16 @@ from app.api.assessment_auth import (
 from app.api.teacher_api import get_audio_store, get_db, get_image_store
 from app.media.fixed_audio import AudioStore, FixedAudio
 from app.papers.paper import PaperEntry
-from app.sessions.assessment_session import Attempt, SessionTask, redo_attempt, start_attempt
+from app.sessions.assessment_session import (
+    AssessmentSession,
+    Attempt,
+    SessionTask,
+    redo_attempt,
+    start_attempt,
+)
 from app.sessions.close_manifest import IncompleteSession, SessionTaskIntegrityError, close_session
 from app.sessions.submission import Playback, finish_playback, start_playback
+from app.task_types import dialogue_assessment as dialogue
 from app.task_types.dispatch import SUPPORTED
 from app.task_types.instruction import submit_instruction
 from app.task_types.speaking_guidance import GuidanceAudio, SpeakingHelpRequest
@@ -39,7 +46,16 @@ class Input(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class DialogueRetry(Input):
+    attempt_id: UUID
+    turn_id: UUID
+    step: str
+    generation: int = Field(ge=0, strict=True)
+    media_id: UUID | None = None
+
+
 class PlaybackInput(Input):
+    turn_id: UUID | None = None
     attempt_id: UUID
     request_id: str = Field(min_length=1, pattern=r"\S")
     kind: Literal["GUIDE", "INITIAL_PROMPT", "USER_REPLAY", "TECHNICAL_RETRY", "GUIDANCE"]
@@ -83,6 +99,7 @@ def _require_supported_task(db, session_id, task_id):
     _, _, revision = task_row(db, session_id, task_id)
     if revision.task_type not in SUPPORTED:
         raise HTTPException(409, "Unsupported task type")
+    return revision.task_type
 
 
 def attempt_view(attempt):
@@ -95,7 +112,16 @@ def playback_view(row, session_id, task_id):
         if row.guidance_audio_id
         else f"audio/{row.audio_id}"
     )
+    if row.dialogue_audio_id:
+        resource = (
+            f"attempts/{row.attempt_id}/turns/{row.dialogue_turn_id}/audio/{row.dialogue_audio_id}"
+        )
     return {
+        **(
+            {"turn_id": row.dialogue_turn_id, "dialogue_audio_id": row.dialogue_audio_id}
+            if row.dialogue_turn_id
+            else {}
+        ),
         "playback_id": row.playback_id,
         "attempt_id": row.attempt_id,
         "request_id": row.request_id,
@@ -143,6 +169,7 @@ def content(
         "position": entry.position,
         "task_type": revision.task_type,
         "prompt_text": revision.prompt_text,
+        **({"target_rounds": revision.target_rounds} if revision.task_type == "dialogue" else {}),
         "question_image_url": f"{base}/images/question"
         if revision.question_image_asset_id
         else None,
@@ -187,6 +214,36 @@ def audio(
     except ValueError as exc:
         raise HTTPException(404, "Audio unavailable") from exc
     return Response(data, media_type=row.media_type, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/tasks/{task_id}/attempts/{attempt_id}/turns/{turn_id}/audio/{audio_id}")
+def dialogue_audio(
+    session_id: UUID,
+    task_id: UUID,
+    attempt_id: UUID,
+    turn_id: UUID,
+    audio_id: UUID,
+    _auth: UUID = read_auth,
+    db: Session = read_db,
+    store: AudioStore = audio_store,
+):
+    task, _, revision = task_row(db, session_id, task_id)
+    if revision.task_type != "dialogue" or task.current_attempt_id != attempt_id:
+        raise HTTPException(404, "Audio not found")
+    repo = dialogue.repository(db, session_id, task_id, attempt_id)
+    try:
+        state = repo.read(
+            task, db.get(Attempt, attempt_id), db.get(AssessmentSession, session_id).status
+        ).state
+        if not state.current.advance or (turn_id, audio_id) != (
+            state.current.turn_id,
+            state.current.audio_id,
+        ):
+            raise HTTPException(404, "Audio not found")
+        data, media_type = repo.question_audio(state, store)
+    except (ValueError, OSError) as exc:
+        raise HTTPException(404, "Audio unavailable") from exc
+    return Response(data, media_type=media_type, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/tasks/{task_id}/guidance-audio/{audio_id}")
@@ -270,9 +327,12 @@ def begin(session_id: UUID, task_id: UUID, _auth: UUID = write_auth, db: Session
     with db.begin():
         db.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
         confirm_write_access(db, session_id, _auth)
-        _require_supported_task(db, session_id, task_id)
+        kind = _require_supported_task(db, session_id, task_id)
         try:
-            return attempt_view(start_attempt(db, session_id=session_id, session_task_id=task_id))
+            attempt = start_attempt(db, session_id=session_id, session_task_id=task_id)
+            if kind == "dialogue" and attempt.status == "OPEN":
+                dialogue.repository(db, session_id, task_id, attempt.attempt_id).initialize()
+            return attempt_view(attempt)
         except ValueError as exc:
             conflict(exc)
 
@@ -289,12 +349,27 @@ def playback_start(
     with db.begin():
         db.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
         confirm_write_access(db, session_id, _auth)
-        task_row(db, session_id, task_id)
+        _, _, revision = task_row(db, session_id, task_id)
         try:
-            row = start_playback(
-                db, session_id=session_id, session_task_id=task_id, store=store, **body.model_dump()
-            )
+            if revision.task_type == "dialogue":
+                row = dialogue.start_playback(
+                    dialogue.repository(db, session_id, task_id, body.attempt_id),
+                    store=store,
+                    **body.model_dump(exclude={"attempt_id"}),
+                )
+            else:
+                if body.turn_id:
+                    raise ValueError("Unexpected turn")
+                row = start_playback(
+                    db,
+                    session_id=session_id,
+                    session_task_id=task_id,
+                    store=store,
+                    **body.model_dump(exclude={"turn_id"}),
+                )
             return playback_view(row, session_id, task_id)
+        except OSError as exc:
+            raise HTTPException(409, "Audio unavailable") from exc
         except ValueError as exc:
             conflict(exc)
 
@@ -312,8 +387,16 @@ def playback_finish(
     with db.begin():
         db.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
         confirm_write_access(db, session_id, _auth)
-        task_row(db, session_id, task_id)
+        _, _, revision = task_row(db, session_id, task_id)
         try:
+            if revision.task_type == "dialogue":
+                row = dialogue.finish_playback(
+                    dialogue.repository(db, session_id, task_id, body.attempt_id),
+                    playback_id,
+                    body.completed,
+                    store,
+                )
+                return playback_view(row, session_id, task_id)
             row = finish_playback(
                 db,
                 session_id=session_id,
@@ -323,6 +406,8 @@ def playback_finish(
                 **body.model_dump(),
             )
             return playback_view(row, session_id, task_id)
+        except OSError as exc:
+            raise HTTPException(409, "Audio unavailable") from exc
         except ValueError as exc:
             conflict(exc)
 
@@ -363,14 +448,17 @@ def redo(
     with db.begin():
         db.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
         confirm_write_access(db, session_id, _auth)
-        _require_supported_task(db, session_id, task_id)
+        kind = _require_supported_task(db, session_id, task_id)
         try:
             attempt = redo_attempt(
                 db, session_id=session_id, session_task_id=task_id, **body.model_dump()
             )
+            current = db.get(SessionTask, task_id).current_attempt_id
+            if kind == "dialogue" and current == attempt.attempt_id and attempt.status == "OPEN":
+                dialogue.repository(db, session_id, task_id, current).initialize()
             return {
                 **attempt_view(attempt),
-                "current_attempt_id": db.get(SessionTask, task_id).current_attempt_id,
+                "current_attempt_id": current,
             }
         except ValueError as exc:
             conflict(exc)
@@ -397,5 +485,35 @@ def close(session_id: UUID, body: CloseInput, _auth: UUID = write_auth, db: Sess
                     "missing_paper_entry_ids": [str(x) for x in exc.missing_paper_entry_ids],
                 },
             ) from exc
+        except ValueError as exc:
+            conflict(exc)
+
+
+@router.post("/tasks/{task_id}/dialogue/retry")
+def retry_dialogue(
+    session_id: UUID,
+    task_id: UUID,
+    body: DialogueRetry,
+    _auth: UUID = write_auth,
+    db: Session = write_db,
+):
+    with db.begin():
+        db.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+        confirm_write_access(db, session_id, _auth)
+        try:
+            op = dialogue.retry_processing(
+                dialogue.repository(db, session_id, task_id, body.attempt_id),
+                body.turn_id,
+                body.step,
+                body.generation,
+                body.media_id,
+            )
+            return {
+                "attempt_id": op.attempt_id,
+                "turn_id": op.turn_id,
+                "step": op.step,
+                "generation": op.generation,
+                "media_id": op.media_id,
+            }
         except ValueError as exc:
             conflict(exc)
