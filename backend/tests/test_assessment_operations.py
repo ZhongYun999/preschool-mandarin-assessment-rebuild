@@ -138,6 +138,23 @@ def test_http_flow_and_redo(db, client, setup_api):
         row = play(second, kind, request).json()
         assert finish_http(row, second).status_code == 200
         assert finish_http(row, second).status_code == 200
+    failed = play(second, "USER_REPLAY", "failed").json()
+    assert finish_http(failed, second, False).status_code == 200
+    actions = client.get(root, headers=headers).json()["tasks"][0]["allowed_actions"]
+    assert set(actions) == {"SUBMIT_INSTRUCTION", "START_USER_REPLAY", "REDO_ATTEMPT"}
+    assert (
+        client.post(
+            base + "/playbacks",
+            headers=headers,
+            json={
+                "attempt_id": second,
+                "kind": "TECHNICAL_RETRY",
+                "request_id": "retry-failed",
+                "retry_of_id": failed["playback_id"],
+            },
+        ).status_code
+        == 409
+    )
     body = {"attempt_id": second, "submit_request_id": "submit", "selected_choice_id": "B"}
     result = client.post(base + "/submissions/instruction", headers=headers, json=body)
     assert result.status_code == 200

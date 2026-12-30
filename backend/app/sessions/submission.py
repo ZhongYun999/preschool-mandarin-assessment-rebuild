@@ -162,10 +162,12 @@ class PlaybackFacts:
             return "prompt"
         return None
 
-    def retry_role(self, original):
-        if original.status == "FAILED" and original.playback_id not in self.recovered:
-            return self.fixed_role(original.kind)
-        return None
+    def can_retry(self, original):
+        return (
+            original.kind in ("GUIDE", "INITIAL_PROMPT", "GUIDANCE")
+            and original.status == "FAILED"
+            and original.playback_id not in self.recovered
+        )
 
     def fixed_actions(self, db, entry_id, *, include_replay):
         if self.busy:
@@ -188,7 +190,9 @@ class PlaybackFacts:
         for kind in kinds:
             if self.fixed_role(kind) in ready:
                 actions.append(f"START_{kind}")
-        if any(row.kind in kinds and self.retry_role(row) in ready for row in self.rows):
+        if not self.answer_ready and any(
+            self.can_retry(row) and self.fixed_role(row.kind) in ready for row in self.rows
+        ):
             actions.append("RETRY_PLAYBACK")
         return actions
 
@@ -231,6 +235,7 @@ def effective_replay_ids(session, attempt_id):
 
 
 def completed_replays(rows):
+    """Count legacy successful retries under the original replay identity."""
     originals = {row.playback_id: row for row in rows if row.kind == "USER_REPLAY"}
     completed_retries = {
         row.retry_of_id
@@ -294,7 +299,7 @@ def start_playback(
     original = None
     if kind == "TECHNICAL_RETRY":
         original = next((p for p in facts.rows if p.playback_id == retry_of_id), None)
-        if original is None or original.status != "FAILED" or retry_of_id in facts.recovered:
+        if original is None or not facts.can_retry(original):
             raise ValueError("Invalid technical retry")
     elif retry_of_id is not None:
         raise ValueError("Unexpected retry identity")
@@ -312,7 +317,7 @@ def start_playback(
     else:
         if help_request_id is not None:
             raise ValueError("Unexpected help request identity")
-        role = facts.retry_role(original) if original else facts.fixed_role(kind)
+        role = facts.fixed_role(source)
         if role is None:
             raise ValueError("Playback is not allowed in this stage")
         audio = session.scalar(

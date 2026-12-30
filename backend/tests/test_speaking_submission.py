@@ -106,19 +106,18 @@ def test_manifest_frozen_counts_and_idempotence(db, client, flow):
         ).status_code
         == 200
     )
-    retry = client.post(
+    fresh = client.post(
         base + "/playbacks",
         headers=headers,
         json={
             "attempt_id": aid,
-            "request_id": "retry",
-            "kind": "TECHNICAL_RETRY",
-            "retry_of_id": replay["playback_id"],
+            "request_id": "fresh",
+            "kind": "USER_REPLAY",
         },
     ).json()
     assert (
         client.post(
-            base + "/playbacks/" + retry["playback_id"] + "/finish",
+            base + "/playbacks/" + fresh["playback_id"] + "/finish",
             headers=headers,
             json={"attempt_id": aid, "completed": True},
         ).status_code
@@ -143,7 +142,7 @@ def test_manifest_frozen_counts_and_idempotence(db, client, flow):
             "help_request_id"
         ] == str(help_id)
         assert manifest["replay_count"] == 1 and manifest["replay_playback_ids"] == [
-            replay["playback_id"]
+            fresh["playback_id"]
         ]
         intents = list(
             session.scalars(
