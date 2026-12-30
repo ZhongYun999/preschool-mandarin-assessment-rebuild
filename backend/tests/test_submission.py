@@ -273,13 +273,42 @@ def test_concurrent_duplicate_submissions_have_one_intent(db, context):
         assert s.scalar(select(func.count()).select_from(EvaluationIntent)) == 1
 
 
-def test_technical_retry_completes_original_replay_once(db, context):
+def test_failed_replay_requires_new_playback(db, context):
+    deliver(db, context)
+    with Session(db) as s, s.begin():
+        old = start(s, context, "USER_REPLAY", "old").playback_id
+        finish(s, context, old, False)
+        assert start(s, context, "USER_REPLAY", "old").status == "FAILED"
+        with pytest.raises(ValueError):
+            start(s, context, "TECHNICAL_RETRY", "retry", old)
+        fresh = start(s, context, "USER_REPLAY", "new").playback_id
+        assert fresh != old
+        with pytest.raises(ValueError):
+            finish(s, context, old)
+        finish(s, context, fresh)
+        finish(s, context, fresh)
+        assert submit(s, context).inputs["replay_playback_ids"] == [str(fresh)]
+
+
+def test_legacy_technical_retry_completes_original_replay_once(db, context):
     deliver(db, context)
     with Session(db) as s, s.begin():
         replay = start(s, context, "USER_REPLAY", "r").playback_id
         finish(s, context, replay, False)
-        retry = start(s, context, "TECHNICAL_RETRY", "retry", replay).playback_id
-        finish(s, context, retry)
+        # Simulate an in-flight retry created before the replay policy changed.
+        legacy = Playback(
+            attempt_id=context["attempt_id"],
+            request_id="retry",
+            kind="TECHNICAL_RETRY",
+            retry_of_id=replay,
+            status="STARTED",
+            audio_id=s.get(Playback, replay).audio_id,
+        )
+        s.add(legacy)
+        s.flush()
+        assert start(s, context, "TECHNICAL_RETRY", "retry", replay) is legacy
+        finish(s, context, legacy.playback_id)
+        finish(s, context, legacy.playback_id)
         result = submit(s, context)
         assert result.inputs["replay_playback_ids"] == [str(replay)]
 

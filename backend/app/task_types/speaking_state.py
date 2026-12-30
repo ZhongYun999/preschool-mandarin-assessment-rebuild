@@ -2,7 +2,7 @@
 
 from sqlalchemy import select
 
-from app.sessions.submission import Playback, completed_replays
+from app.sessions.submission import completed_replays
 from app.task_types.speaking import can_interact, finish_qualification
 from app.task_types.speaking_guidance import (
     GuidanceAudio,
@@ -11,7 +11,7 @@ from app.task_types.speaking_guidance import (
 )
 from app.task_types.speaking_playback import (
     guidance_matches,
-    replay_frozen_resource,
+    replay_resource_available,
     replay_target,
 )
 from app.task_types.speaking_recovery import retryable
@@ -78,45 +78,20 @@ def project(
     replay_source, replay_audio, replay_help, help_count = replay_target(
         db, task, attempt.attempt_id
     )
-    checked = {}
-
-    def usable(row):
-        key = row.audio_id, row.guidance_audio_id
-        if key not in checked:
-            try:
-                replay_frozen_resource(db, task, attempt.attempt_id, row, store)
-                checked[key] = True
-            except ValueError:
-                checked[key] = False
-        return checked[key]
-
-    replay_available = False
-    if replay_audio:
-        replay_available = usable(
-            Playback(
-                audio_id=replay_audio.audio_id if replay_source == "INITIAL_PROMPT" else None,
-                guidance_audio_id=replay_audio.audio_id if replay_source == "GUIDANCE" else None,
-            )
-        )
-    roots = {p.playback_id: p for p in playback.rows if p.kind == "USER_REPLAY"}
+    replay_available = (
+        replay_help is None or guidance_matches(replay_audio, replay_help, attempt.attempt_id)
+    ) and replay_resource_available(replay_audio, store)
+    roots = {p.playback_id for p in playback.rows if p.kind == "USER_REPLAY"}
     replay_rows = [
         p
         for p in playback.rows
         if p.kind == "USER_REPLAY" or (p.kind == "TECHNICAL_RETRY" and p.retry_of_id in roots)
     ]
     active_replay = next((p for p in replay_rows if p.status == "STARTED"), None)
-    completed_ids = set(completed_replays(playback.rows))
     available = can_interact(playback, recording_in_progress, help_request, pending_asr)
-    replay_retry_ids = []
     void_reason = None
     actions = ["REDO_ATTEMPT"] if in_progress else []
     if in_progress and attempt.status == "OPEN":
-        if available:
-            replay_retry_ids = [
-                p.playback_id
-                for p in roots.values()
-                if p.status == "FAILED" and p.playback_id not in completed_ids and usable(p)
-            ]
         actions = playback.fixed_actions(db, task.paper_entry_id, include_replay=False)
         if help_request is not None:
             actions = ["REDO_ATTEMPT"]
@@ -151,8 +126,6 @@ def project(
             actions.append("REQUEST_HELP")
             if replay_available:
                 actions.append("START_USER_REPLAY")
-            if replay_retry_ids:
-                actions.append("RETRY_PLAYBACK")
             if qualification["eligible"]:
                 actions.append("FINISH_SPEAKING")
         if pending_asr and pending_asr[-1] is not None and retryable(pending_asr[-1]):
@@ -174,7 +147,7 @@ def project(
         if segments and segments[-1].segment_id in recognition
         else None,
         "checkpoint_b": bool(segments) and not pending_asr,
-        "replay_count": len(completed_ids),
+        "replay_count": len(completed_replays(playback.rows)),
         "replay_target": {
             "source": replay_source,
             "audio_id": replay_audio.audio_id if replay_audio else None,
@@ -201,7 +174,7 @@ def project(
             }
             for p in replay_rows
         ],
-        "replay_retry_ids": replay_retry_ids if "RETRY_PLAYBACK" in actions else [],
+        "replay_retry_ids": [],
         "effective_help_count": help_count,
         "latest_delivered_help_request_id": replay_help.help_request_id if replay_help else None,
         "latest_delivered_guidance": {

@@ -621,8 +621,11 @@ def test_mixed_recording_actions_follow_playback_and_recording_ownership(
     replay = play("USER_REPLAY").json()["playback_id"]
     assert submit(client, f, aid, rid, index, task_type=kind).status_code == 409
     finish(replay, False)
-    assert actions(index) == ready | {"RETRY_PLAYBACK"}
-    finish(play("TECHNICAL_RETRY", replay).json()["playback_id"], True)
+    assert actions(index) == ready
+    assert play("TECHNICAL_RETRY", replay).status_code == 409
+    fresh = play("USER_REPLAY").json()["playback_id"]
+    assert fresh != replay
+    finish(fresh, True)
     assert actions(index) == ready
     assert submit(client, f, aid, rid, index, task_type=kind).status_code == 200
     assert actions(index) == {"REDO_ATTEMPT"}

@@ -98,19 +98,16 @@ def _verify_delivery(audio, help_row, attempt_id, store):
 def bind(db, task, row, original, facts, help_id, store):
     store = store or AudioStore()
     attempt_id = row.attempt_id
-    if (original or row).kind == "USER_REPLAY":
+    if row.kind == "USER_REPLAY":
         if help_id is not None or not input_allowed(db, attempt_id, facts):
             raise ValueError("Speaking replay is not allowed in this stage")
-        if original:
-            row.audio_id, row.guidance_audio_id = original.audio_id, original.guidance_audio_id
+        _, audio, _, _ = replay_target(db, task, attempt_id)
+        if audio is None:
+            raise ValueError("Replay audio unavailable")
+        if isinstance(audio, FixedAudio):
+            row.audio_id = audio.audio_id
         else:
-            _, audio, _, _ = replay_target(db, task, attempt_id)
-            if audio is None:
-                raise ValueError("Replay audio unavailable")
-            if isinstance(audio, FixedAudio):
-                row.audio_id = audio.audio_id
-            else:
-                row.guidance_audio_id = audio.audio_id
+            row.guidance_audio_id = audio.audio_id
         replay_frozen_resource(db, task, attempt_id, row, store)
         return
     help_row = active_help(db, attempt_id)
@@ -129,6 +126,7 @@ def bind(db, task, row, original, facts, help_id, store):
 def validate_completion(db, task, row, store):
     """Validate before flushing the receipt. Apply D only after that flush, in the same transaction."""
     original = db.get(Playback, row.retry_of_id) if row.retry_of_id else None
+    # A legacy retry can still be STARTED when the new policy takes effect.
     if (original or row).kind == "USER_REPLAY":
         if original and (
             original.attempt_id != row.attempt_id

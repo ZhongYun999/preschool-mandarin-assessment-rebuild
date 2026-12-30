@@ -84,7 +84,7 @@ def test_initial_replay_idempotence_and_serial_operation(db, client, flow):
     assert "START_USER_REPLAY" in state["allowed_actions"]
 
 
-def test_dynamic_replay_retries_and_later_guidance(db, client, flow):
+def test_dynamic_replay_failure_and_later_guidance(db, client, flow):
     root, base, headers, aid = ready(client, flow)
     first = UUID(help_request(client, base, headers, aid, "first").json()["help_request_id"])
     assert execute(
@@ -111,15 +111,18 @@ def test_dynamic_replay_retries_and_later_guidance(db, client, flow):
         p["playback_id"] == original["playback_id"] and p["status"] == "FAILED"
         for p in state["replay_playbacks"]
     )
-    attempt1 = retry(client, base, headers, aid, original, "retry-1")
-    assert (
-        attempt1.status_code == 200
-        and attempt1.json()["guidance_audio_id"] == original["guidance_audio_id"]
-    )
-    assert finish(client, base, headers, aid, attempt1.json(), False).status_code == 200
-    attempt2 = retry(client, base, headers, aid, original, "retry-2")
-    assert attempt2.status_code == 200
-    assert finish(client, base, headers, aid, attempt2.json(), True).status_code == 200
+    assert state["replay_retry_ids"] == []
+    actions = client.get(root, headers=headers).json()["tasks"][0]["allowed_actions"]
+    assert {"START_RECORDING", "REQUEST_HELP", "START_USER_REPLAY"} <= set(actions)
+    assert "RETRY_PLAYBACK" not in actions
+    assert retry(client, base, headers, aid, original, "retry-1").status_code == 409
+    fresh = start(client, base, headers, aid, "fresh").json()
+    assert fresh["playback_id"] != original["playback_id"]
+    assert fresh["guidance_audio_id"] == original["guidance_audio_id"]
+    assert finish(client, base, headers, aid, original, False).status_code == 200
+    assert finish(client, base, headers, aid, original, True).status_code == 409
+    assert finish(client, base, headers, aid, fresh, True).status_code == 200
+    assert finish(client, base, headers, aid, fresh, True).status_code == 200
     assert retry(client, base, headers, aid, original, "retry-3").status_code == 409
     state = client.get(root, headers=headers).json()["tasks"][0]
     assert state["speaking"]["replay_count"] == 1 and state["speaking"]["effective_help_count"] == 1
@@ -300,13 +303,11 @@ def test_retry_and_new_replay_compete(db, client, flow):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         a, b = pool.submit(recover), pool.submit(fresh)
-        assert sorted([a.result(timeout=15).status_code, b.result(timeout=15).status_code]) == [
-            200,
-            409,
-        ]
+        assert a.result(timeout=15).status_code == 409
+        assert b.result(timeout=15).status_code == 200
 
 
-def test_retry_keeps_old_audio_after_new_guidance(db, client, flow):
+def test_fresh_replay_uses_latest_guidance_after_failure(db, client, flow):
     root, base, headers, aid = ready(client, flow)
     first = UUID(help_request(client, base, headers, aid, "first").json()["help_request_id"])
     assert execute(
@@ -329,12 +330,11 @@ def test_retry_keeps_old_audio_after_new_guidance(db, client, flow):
         retransmit.status_code == 200
         and retransmit.json()["playback_id"] == original["playback_id"]
     )
-    resumed = retry(client, base, headers, aid, original, "retry")
-    assert (
-        resumed.status_code == 200
-        and resumed.json()["guidance_audio_id"] == original["guidance_audio_id"]
-    )
-    assert finish(client, base, headers, aid, resumed.json(), True).status_code == 200
+    assert retry(client, base, headers, aid, original, "retry").status_code == 409
+    target = client.get(root, headers=headers).json()["tasks"][0]["speaking"]["replay_target"]
+    fresh = start(client, base, headers, aid, "new-replay").json()
+    assert fresh["guidance_audio_id"] == target["audio_id"] != original["guidance_audio_id"]
+    assert finish(client, base, headers, aid, fresh, True).status_code == 200
     state = client.get(root, headers=headers).json()["tasks"][0]["speaking"]
     assert state["effective_help_count"] == 2 and state["replay_count"] == 1
     assert state["replay_target"]["help_request_id"] == str(second)
@@ -394,7 +394,9 @@ def test_deleted_frozen_audio_cannot_complete_replay(db, client, flow):
     assert "RETRY_PLAYBACK" not in state["allowed_actions"]
 
 
-def test_state_verifies_shared_retry_audio_once_and_rechecks_next_query(client, flow, monkeypatch):
+def test_state_checks_only_current_replay_audio_and_rechecks_next_query(
+    db, client, flow, monkeypatch
+):
     from app.api.teacher_api import get_audio_store
     from app.main import app
 
@@ -404,6 +406,9 @@ def test_state_verifies_shared_retry_audio_once_and_rechecks_next_query(client, 
         replay = start(client, base, headers, aid, request).json()
         assert finish(client, base, headers, aid, replay, False).status_code == 200
         failed.append(replay["playback_id"])
+    help_id = UUID(help_request(client, base, headers, aid).json()["help_request_id"])
+    assert execute(db, claim(db, help_id, prompt="prompt", contract=CONTRACT), FakeGuidance())
+    simulate_delivery(db, root, base, aid, help_id)
     store = app.dependency_overrides[get_audio_store]()
     read = store.read
     calls = []
@@ -415,7 +420,10 @@ def test_state_verifies_shared_retry_audio_once_and_rechecks_next_query(client, 
     monkeypatch.setattr(store, "read", tracked)
     monkeypatch.setitem(app.dependency_overrides, get_audio_store, lambda: store)
     state = client.get(root, headers=headers).json()["tasks"][0]
-    assert set(state["speaking"]["replay_retry_ids"]) == set(failed)
+    assert state["speaking"]["replay_retry_ids"] == []
+    assert {
+        p["playback_id"] for p in state["speaking"]["replay_playbacks"] if p["status"] == "FAILED"
+    } == set(failed)
     assert len(calls) == 1
     (store.root / calls[0]).unlink()
     state = client.get(root, headers=headers).json()["tasks"][0]
@@ -423,3 +431,39 @@ def test_state_verifies_shared_retry_audio_once_and_rechecks_next_query(client, 
     assert not state["speaking"]["replay_retry_ids"]
     assert not {"RETRY_PLAYBACK", "START_USER_REPLAY"}.intersection(state["allowed_actions"])
     assert state["speaking"]["replay_count"] == 0
+
+
+def test_legacy_started_guidance_replay_retry_accepts_only_existing_receipt(db, client, flow):
+    from app.sessions.submission import Playback
+
+    root, base, headers, aid = ready(client, flow)
+    help_id = UUID(help_request(client, base, headers, aid).json()["help_request_id"])
+    assert execute(db, claim(db, help_id, prompt="prompt", contract=CONTRACT), FakeGuidance())
+    simulate_delivery(db, root, base, aid, help_id)
+    original = start(client, base, headers, aid, "old").json()
+    assert finish(client, base, headers, aid, original, False).status_code == 200
+    with Session(db) as session, session.begin():
+        legacy = Playback(
+            attempt_id=UUID(aid),
+            request_id="legacy",
+            kind="TECHNICAL_RETRY",
+            retry_of_id=UUID(original["playback_id"]),
+            status="STARTED",
+            guidance_audio_id=UUID(original["guidance_audio_id"]),
+        )
+        session.add(legacy)
+        session.flush()
+        pid = str(legacy.playback_id)
+    state = client.get(root, headers=headers).json()["tasks"][0]
+    assert state["speaking"]["active_replay"]["playback_id"] == pid
+    assert state["speaking"]["replay_count"] == 0
+    assert set(state["allowed_actions"]) == {"FINISH_PLAYBACK", "REDO_ATTEMPT"}
+    assert start(client, base, headers, aid, "busy").status_code == 409
+    existing = retry(client, base, headers, aid, original, "legacy").json()
+    assert existing["playback_id"] == pid
+    assert finish(client, base, headers, aid, existing, True).status_code == 200
+    assert finish(client, base, headers, aid, existing, True).status_code == 200
+    assert retry(client, base, headers, aid, original, "another").status_code == 409
+    state = client.get(root, headers=headers).json()["tasks"][0]["speaking"]
+    assert state["replay_count"] == state["effective_help_count"] == 1
+    assert state["replay_retry_ids"] == []
