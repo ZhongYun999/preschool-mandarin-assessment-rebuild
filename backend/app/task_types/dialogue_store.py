@@ -111,6 +111,9 @@ class DialogueStore:
     def _prompt(self) -> FrozenPrompt:
         task, attempt = _locked(self.db, self.session_id, self.task_id, self.attempt_id)
         _open(task, attempt)
+        return self._frozen(task)
+
+    def _frozen(self, task):
         revision = _revision(self.db, task)
         if revision.task_type != "dialogue":
             raise ValueError("Not a dialogue")
@@ -161,13 +164,22 @@ class DialogueStore:
     def load(self) -> DialogueHandler:
         return self._restore(self._prompt())
 
-    def _restore(self, prompt: FrozenPrompt) -> DialogueHandler:
-        rows = self.db.execute(
-            self._rows(DialogueTurn)
-            .add_columns(DialogueAudio)
-            .outerjoin(DialogueAudio, DialogueAudio.turn_id == DialogueTurn.turn_id)
-            .order_by(DialogueTurn.position)
-        ).all()
+    def read(self, task, attempt, session_status) -> DialogueHandler:
+        """Project the caller's repeatable-read snapshot without locking or initializing."""
+        if (
+            task.session_id != self.session_id
+            or task.session_task_id != self.task_id
+            or attempt.session_task_id != self.task_id
+            or attempt.attempt_id != self.attempt_id
+            or task.current_attempt_id != self.attempt_id
+        ):
+            raise ValueError("Wrong dialogue identity")
+        return self._restore(
+            self._frozen(task), Access(session_status, task.current_attempt_id, attempt.status)
+        )
+
+    def operation(self) -> Execution | None:
+        """Read only the execution token for upload preflight. Never authorizes a write."""
         pending = self.db.get(DialogueOperation, self.attempt_id, populate_existing=True)
         op = None
         if pending:
@@ -180,6 +192,16 @@ class DialogueStore:
                 pending.retries_left,
                 pending.error,
             )
+        return op
+
+    def _restore(self, prompt: FrozenPrompt, access: Access | None = None) -> DialogueHandler:
+        rows = self.db.execute(
+            self._rows(DialogueTurn)
+            .add_columns(DialogueAudio)
+            .outerjoin(DialogueAudio, DialogueAudio.turn_id == DialogueTurn.turn_id)
+            .order_by(DialogueTurn.position)
+        ).all()
+        op = self.operation()
         plays = {}
         active = []
         for p in self.db.scalars(self._rows(Playback).order_by(Playback.dialogue_sequence)):
@@ -243,7 +265,7 @@ class DialogueStore:
         state = Dialogue(self.attempt_id, prompt, tuple(turns), op)
         return DialogueHandler(
             state,
-            Access("IN_PROGRESS", self.attempt_id, "OPEN"),
+            access or Access("IN_PROGRESS", self.attempt_id, "OPEN"),
             automatic_retries=self.automatic_retries,
         )
 
@@ -255,22 +277,22 @@ class DialogueStore:
         self.db.flush()
         return state
 
-    def _request(self, model, request_id, turn_id):
+    def requested_media(self, model, request_id, turn_id):
         _identity(request_id)
         existing = self.db.scalar(self._rows(model).where(model.request_id == request_id))
         if existing and existing.dialogue_turn_id != turn_id:
             raise ValueError("Request belongs to a different turn")
         return existing
 
-    def _verify(self, state: Dialogue, store: AudioStore):
+    def question_audio(self, state: Dialogue, store: AudioStore):
         turn = state.current
         if turn.advance:
             audio = self.db.get(DialogueAudio, turn.audio_id)
             if not audio or audio.turn_id != turn.turn_id:
                 raise ValueError("Missing question audio")
-            return store.read(audio.storage_ref, audio.sha256)
+            return store.read(audio.storage_ref, audio.sha256), audio.media_type
         fixed = self.db.get(FixedAudio, turn.audio_id)
-        return store.read(fixed.storage_ref, fixed.content_sha256)
+        return store.read(fixed.storage_ref, fixed.content_sha256), fixed.media_type
 
     def _playback(self, state, request_id, previous=None):
         turn = state.current
@@ -300,13 +322,13 @@ class DialogueStore:
 
     def play(self, turn_id: UUID, request_id: str, *, replay: bool, store: AudioStore):
         handler = self.load()
-        existing = self._request(Playback, request_id, turn_id)
+        existing = self.requested_media(Playback, request_id, turn_id)
         if existing:
             if existing.kind != ("USER_REPLAY" if replay else "INITIAL_PROMPT"):
                 raise ValueError("Playback request conflicts")
             return handler.state
         state = handler.play(turn_id, replay=replay)
-        self._verify(state, store)
+        self.question_audio(state, store)
         return self._playback(state, request_id)
 
     def delivered(self, token: Execution, store: AudioStore):
@@ -314,13 +336,13 @@ class DialogueStore:
         state = handler.delivered(token)
         if state is handler.state:
             return state
-        self._verify(state, store)
+        self.question_audio(state, store)
         self.db.get(Playback, token.media_id).status = "COMPLETED"
         return self._persist(state)
 
     def record(self, turn_id: UUID, request_id: str):
         handler = self.load()
-        if self._request(Recording, request_id, turn_id):
+        if self.requested_media(Recording, request_id, turn_id):
             return handler.state
         state = handler.record(turn_id)
         self.db.add(
@@ -342,9 +364,47 @@ class DialogueStore:
         self.db.get(Recording, token.media_id).status = "CANCELLED"
         return self._persist(state)
 
+    def upload(
+        self,
+        recording_id,
+        expected_operation,
+        info: AudioInfo,
+        resource: Resource,
+        store: RecordingStore,
+    ):
+        """End recording and accept inspected bytes in one locked transition."""
+        handler = self.load()
+        row = self.db.get(Recording, recording_id)
+        if not row or row.attempt_id != self.attempt_id or not row.dialogue_turn_id:
+            raise ValueError("Unknown recording")
+        if row.status == "SAVED":
+            if (row.storage_ref, row.sha256, row.media_type) != (
+                resource.storage_ref,
+                resource.sha256,
+                resource.media_type,
+            ):
+                raise ValueError("Recording upload conflicts")
+            return row
+        op = handler.pending_result
+        if (
+            row.status != "STARTED"
+            or not op
+            or op != expected_operation
+            or op.media_id != recording_id
+        ):
+            raise ValueError("Stale upload")
+        if op.step == Step.RECORD:
+            handler = DialogueHandler(
+                handler.stop(op), handler.access, automatic_retries=self.automatic_retries
+            )
+        self._save(handler, handler.state.operation, info, resource, store)
+        return row
+
     def saved(self, token: Execution, info: AudioInfo, resource: Resource, store: RecordingStore):
         """The caller inspects immutable staged bytes before acquiring transaction locks."""
-        handler = self.load()
+        return self._save(self.load(), token, info, resource, store)
+
+    def _save(self, handler, token, info, resource, store):
         state = handler.saved(token, token.media_id, info)
         row = self.db.get(Recording, token.media_id)
         if resource.sha256 != info.sha256 or not resource.media_type:
@@ -413,7 +473,7 @@ class DialogueStore:
                 if store is None:
                     raise ValueError("Playback recovery needs audio store")
                 try:
-                    self._verify(state, store)
+                    self.question_audio(state, store)
                 except (ValueError, OSError):
                     # The failure is real even when the resource cannot be dispatched again.
                     state = handler.failed(token, code, retry_available=False)
@@ -423,11 +483,15 @@ class DialogueStore:
             old.status = "FAILED"
         return self._persist(state)
 
-    def retry(self, token: Execution, *, store: AudioStore | None = None):
+    def retry(
+        self, token: Execution, *, store: AudioStore | None = None, request_id: str | None = None
+    ):
         state = self.load().retry(token)
         if token.step == Step.PLAY:
             if store is None:
                 raise ValueError("Playback recovery needs audio store")
-            self._verify(state, store)
-            return self._playback(state, str(uuid4()), self.db.get(Playback, token.media_id))
+            self.question_audio(state, store)
+            return self._playback(
+                state, request_id or str(uuid4()), self.db.get(Playback, token.media_id)
+            )
         return self._persist(state)

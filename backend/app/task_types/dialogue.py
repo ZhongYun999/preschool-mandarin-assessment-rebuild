@@ -299,14 +299,15 @@ class DialogueHandler:
         if expected_attempt_id != self.state.attempt_id or action not in self.allowed_actions:
             raise ValueError("Stale or unavailable dialogue action")
 
+    @property
+    def pending_result(self) -> Execution | None:
+        op = self.state.operation
+        if self._current and self.access.attempt_status == "OPEN" and op and not op.stopped:
+            return op
+        return None
+
     def _pending(self, token: Execution, step: Step):
-        if (
-            not self._current
-            or self.access.attempt_status != "OPEN"
-            or token != self.state.operation
-            or token.step != step
-            or token.stopped
-        ):
+        if token is None or token != self.pending_result or token.step != step:
             raise ValueError("Stale or unexpected dialogue result")
 
     def _update(self, turn: Turn, step: Step | None = None, identity: UUID | None = None):

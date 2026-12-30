@@ -17,7 +17,7 @@ from app.papers.paper import PaperEntry
 from app.scoring.models import FinalScoreResult
 from app.sessions.assessment_session import AssessmentSession, Attempt, SessionTask
 from app.sessions.submission import Submission, playback_facts
-from app.task_types import speaking_state
+from app.task_types import dialogue_assessment, speaking_state
 from app.task_types.dispatch import RECORDINGS, SUPPORTED, simple_actions
 from app.taskbank.models import TaskRevision
 
@@ -43,6 +43,7 @@ class TaskState(BaseModel):
     saved_recording_ids: list[UUID]
     allowed_actions: list[str]
     speaking: dict | None = None
+    dialogue: dict | None = None
 
 
 class SessionState(BaseModel):
@@ -87,19 +88,41 @@ def session_state(
         submission = submission_id is not None
         recordings = (
             list(db.scalars(select(Recording).where(Recording.attempt_id == attempt.attempt_id)))
-            if attempt and task_type in RECORDINGS
+            if attempt and task_type in RECORDINGS and task_type != "dialogue"
             else []
         )
         recording_in_progress = any(r.status == "STARTED" for r in recordings)
         saved_recording_ids = [r.recording_id for r in recordings if r.status == "SAVED"]
-        playback = playback_facts(db, attempt.attempt_id, guide_text) if attempt else None
+        playback = (
+            playback_facts(db, attempt.attempt_id, guide_text)
+            if attempt and task_type != "dialogue"
+            else None
+        )
         guide_complete = bool(playback and playback.guide_complete)
         initial_complete = bool(playback and playback.initial_complete)
         playback_in_progress = bool(playback and playback.busy)
         actions = []
         speaking = None
         in_progress = owner.status == "IN_PROGRESS"
-        if attempt and task_type == "speaking":
+        dialogue = None
+        if attempt and task_type == "dialogue":
+            repo = dialogue_assessment.repository(
+                db, session_id, task.session_task_id, attempt.attempt_id
+            )
+            actions, dialogue = dialogue_assessment.project(
+                repo, task, attempt, owner.status, store
+            )
+            guide_complete = True
+            initial_complete = bool(dialogue.get("initial_playback_id"))
+            playback_in_progress = dialogue.pop("playback_in_progress", False)
+            recording_in_progress = dialogue.pop("recording_in_progress", False)
+            saved_recording_ids = dialogue.pop("saved_recording_ids", [])
+            audio_id = dialogue.get("audio_id")
+            base = f"/assessment/sessions/{session_id}/tasks/{task.session_task_id}"
+            if dialogue.get("source") == "LLM":
+                base += f"/attempts/{attempt.attempt_id}/turns/{dialogue['turn_id']}"
+            dialogue["audio_url"] = f"{base}/audio/{audio_id}" if audio_id else None
+        elif attempt and task_type == "speaking":
             actions, speaking = speaking_state.project(
                 db,
                 task,
@@ -148,6 +171,7 @@ def session_state(
                 saved_recording_ids=saved_recording_ids,
                 allowed_actions=actions,
                 speaking=speaking,
+                dialogue=dialogue,
             )
         )
     expected_entries = set(

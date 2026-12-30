@@ -294,13 +294,13 @@ def start_playback(
     help_request_id: UUID | None = None,
     store=None,
 ) -> Playback:
-    from app.task_types.dispatch import RECORDINGS, SPECIAL_PLAYBACK, SUPPORTED
+    from app.task_types.dispatch import RECORDINGS, SPECIAL_PLAYBACK, STANDARD_PLAYBACK
 
     _identity(request_id)
     task, attempt = _locked(session, session_id, session_task_id, attempt_id)
     _open(task, attempt)
     revision = _revision(session, task)
-    if revision.task_type not in SUPPORTED:
+    if revision.task_type not in STANDARD_PLAYBACK:
         raise ValueError("Unsupported task type")
     handler = SPECIAL_PLAYBACK.get(revision.task_type)
     previous = session.scalar(
