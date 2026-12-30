@@ -1,7 +1,8 @@
 """Dialogue facts and single-event transitions for one Attempt.
 
 Bind a fresh handler to locked, authorized session facts for each command. Persist
-the returned snapshot (including the execution token) atomically before dispatch.
+the transition with public Playback/Recording outcomes (including FAILED and
+CANCELLED) before dispatch. Execution is a projection, not a separate journal.
 The caller owns request deduplication, locks, resource verification and sealing.
 """
 
@@ -48,15 +49,30 @@ class Step(StrEnum):
 
 @dataclass(frozen=True)
 class Execution:
+    """Media uses Playback/Recording IDs. ASR/LLM/TTS use (attempt, turn, step)."""
+
     attempt_id: UUID
     turn_id: UUID
     step: Step
-    operation_id: UUID
-    execution_id: UUID
-    retries_left: int
+    media_id: UUID | None = None
+    generation: int = 0
+    retries_left: int = 0
     error: str | None = None
 
     def __post_init__(self):
+        if type(self.generation) is not int or self.generation < 0:
+            raise ValueError("Invalid operation identity")
+        needs_media = self.step in (Step.PLAY, Step.REPLAY, Step.RECORD, Step.SAVE)
+        if needs_media != (self.media_id is not None) or (
+            needs_media and not isinstance(self.media_id, UUID)
+        ):
+            raise ValueError("Inconsistent media identity")
+        if self.step in (Step.RECORD, Step.REPLAY) and (
+            self.error is not None or self.retries_left or self.generation
+        ):
+            raise ValueError("No retry chain for recording start or replay")
+        if self.error is not None and (not self.error.strip() or self.retries_left):
+            raise ValueError("Invalid stopped operation")
         if type(self.retries_left) is not int or self.retries_left < 0:
             raise ValueError("Invalid remaining retry count")
 
@@ -112,11 +128,9 @@ class Answer:
 
 
 @dataclass(frozen=True)
-class Delivery:
-    """Logical playback and the successful receipt, possibly a technical retry."""
-
-    playback_id: UUID
-    execution_id: UUID
+class Advancement:
+    previous_turn_id: UUID
+    generation: int
 
 
 @dataclass(frozen=True)
@@ -124,16 +138,13 @@ class Turn:
     turn_id: UUID
     question: str
     audio_id: UUID | None
-    advance: Execution | None = None
-    initial: Delivery | None = None
-    replays: tuple[Delivery, ...] = ()
+    advance: Advancement | None = None
+    initial: UUID | None = None
+    replays: tuple[UUID, ...] = ()
     answer: Answer | None = None
-    failed_replays: tuple[Execution, ...] = ()
 
-    @property
-    def retryable_replays(self):
-        completed = {delivery.playback_id for delivery in self.replays}
-        return {f.operation_id: f for f in self.failed_replays if f.operation_id not in completed}
+    def delivered(self, step: Step, playback_id: UUID):
+        return playback_id in self.replays if step == Step.REPLAY else playback_id == self.initial
 
     @property
     def source(self):
@@ -166,30 +177,24 @@ class Dialogue:
         recordings = [t.answer.recording_id for t in self.turns if t.answer]
         if len(set(recordings)) != len(recordings):
             raise ValueError("Recording reused across turns")
-        delivered = [d.playback_id for t in self.turns for d in (t.initial, *t.replays) if d]
+        delivered = [d for t in self.turns for d in (t.initial, *t.replays) if d]
         if len(set(delivered)) != len(delivered):
             raise ValueError("Duplicate playback receipt")
         for turn in self.turns:
-            if turn.initial is None and (turn.replays or turn.failed_replays):
+            if any(not isinstance(r, UUID) for r in turn.replays) or (
+                turn.initial is not None and not isinstance(turn.initial, UUID)
+            ):
+                raise ValueError("Invalid playback receipt")
+            if turn.initial is None and turn.replays:
                 raise ValueError("Replay without initial delivery")
-            for failed in turn.failed_replays:
-                if (
-                    failed.attempt_id != self.attempt_id
-                    or failed.turn_id != turn.turn_id
-                    or failed.step != Step.REPLAY
-                    or not isinstance(failed.error, str)
-                    or not failed.error.strip()
-                ):
-                    raise ValueError("Invalid failed replay")
         for previous, following in pairwise(self.turns):
             edge = following.advance
             if (
                 not previous.complete
                 or not edge
-                or edge.step != Step.ADVANCE
-                or edge.stopped
-                or edge.attempt_id != self.attempt_id
-                or edge.turn_id != previous.turn_id
+                or edge.previous_turn_id != previous.turn_id
+                or type(edge.generation) is not int
+                or edge.generation < 0
                 or not following.question.strip()
             ):
                 raise ValueError("Broken dialogue history")
@@ -198,6 +203,10 @@ class Dialogue:
         op = self.operation
         if op and (op.attempt_id != self.attempt_id or op.turn_id != turn.turn_id):
             raise ValueError("Operation outside current turn")
+        if op and op.step in (Step.PLAY, Step.REPLAY) and op.media_id in delivered:
+            raise ValueError("Playback already delivered")
+        if op and op.step in (Step.RECORD, Step.SAVE) and op.media_id in recordings:
+            raise ValueError("Recording already accepted")
         if not turn.audio_id:
             valid = not turn.initial and not turn.answer and op and op.step == Step.TTS
         elif not turn.initial:
@@ -281,10 +290,10 @@ class DialogueHandler:
             "RECOVERABLE_ERROR": {"retry"},
             "READY_TO_FINISH": {"finish"},
         }
-        turn = self.state.current
-        if turn.retryable_replays:
-            normal["WAITING_ANSWER"].add("retry_replay")
-        return frozenset({"restart", *normal.get(self.state.phase, ())})
+        actions = {"restart", *normal.get(self.state.phase, ())}
+        if self.state.operation and self.state.operation.step in (Step.RECORD, Step.SAVE):
+            actions.add("release_lost_recording")
+        return frozenset(actions)
 
     def _require(self, action: str, expected_attempt_id: UUID):
         if expected_attempt_id != self.state.attempt_id or action not in self.allowed_actions:
@@ -307,9 +316,8 @@ class DialogueHandler:
                 self.state.attempt_id,
                 turn.turn_id,
                 step,
-                identity or uuid4(),
-                uuid4(),
-                self.automatic_retries,
+                identity,
+                retries_left=0 if step in (Step.RECORD, Step.REPLAY) else self.automatic_retries,
             )
         turns = (
             self.state.turns
@@ -318,67 +326,63 @@ class DialogueHandler:
         )
         return replace(self.state, turns=(*turns, turn), operation=operation)
 
-    def play(self, turn_id: UUID, playback_id: UUID, *, replay: bool):
+    def play(self, turn_id: UUID, playback_id: UUID | None = None, *, replay: bool):
+        """A known Playback ID is a retransmission, never a new start."""
+        if turn_id != self.state.current.turn_id:
+            raise ValueError("Invalid playback turn")
         turn = self.state.current
-        if turn_id != turn.turn_id or not playback_id:
-            raise ValueError("Invalid playback identity")
         step = Step.REPLAY if replay else Step.PLAY
-        pending = self.state.operation
-        if pending and pending.step == step and pending.operation_id == playback_id:
-            return self.state
-        for previous in self.state.turns:
-            initial = previous.initial and previous.initial.playback_id == playback_id
-            repeated = any(d.playback_id == playback_id for d in previous.replays) or any(
-                f.operation_id == playback_id for f in previous.failed_replays
-            )
-            if initial or repeated:
-                if previous.turn_id != turn_id or replay != repeated:
-                    raise ValueError("Playback identity already bound")
+        if playback_id is not None:
+            op = self.state.operation
+            if op and op.step == step and op.media_id == playback_id:
                 return self.state
+            if turn.delivered(step, playback_id):
+                return self.state
+            raise ValueError("Stale playback")
         self._require("replay" if replay else "play", self.state.attempt_id)
-        return self._update(turn, step, playback_id)
-
-    def retry_replay(self, failed: Execution):
-        self._require("retry_replay", failed.attempt_id)
-        turn = self.state.current
-        if failed != turn.retryable_replays.get(failed.operation_id):
-            raise ValueError("Stale replay retry")
-        return self._update(turn, Step.REPLAY, failed.operation_id)
+        return self._update(turn, step, uuid4())
 
     def delivered(self, token: Execution):
         """Consume only a verified complete receipt. Interruptions go through failed()."""
         if token.step not in (Step.PLAY, Step.REPLAY):
             raise ValueError("Expected playback")
         turn = self.state.current
-        receipt = Delivery(token.operation_id, token.execution_id)
-        if receipt == turn.initial or receipt in turn.replays:
+        receipt = token.media_id
+        if (
+            token.attempt_id == self.state.attempt_id
+            and token.turn_id == turn.turn_id
+            and turn.delivered(token.step, receipt)
+        ):
             return self.state
         self._pending(token, token.step)
         if token.step == Step.REPLAY:
             return self._update(replace(turn, replays=(*turn.replays, receipt)))
         return self._update(replace(turn, initial=receipt))
 
-    def record(self, turn_id: UUID, recording_id: UUID):
+    def record(self, turn_id: UUID):
         self._require("record", self.state.attempt_id)
-        if (
-            turn_id != self.state.current.turn_id
-            or not recording_id
-            or any(t.answer and t.answer.recording_id == recording_id for t in self.state.turns)
-        ):
-            raise ValueError("Invalid recording identity")
-        return self._update(self.state.current, Step.RECORD, recording_id)
+        if turn_id != self.state.current.turn_id:
+            raise ValueError("Invalid recording turn")
+        return self._update(self.state.current, Step.RECORD, uuid4())
+
+    def release_lost_recording(self, token: Execution):
+        """Explicit loss declaration. Cancel this STARTED recording in the same transaction."""
+        self._require("release_lost_recording", token.attempt_id)
+        if token != self.state.operation:
+            raise ValueError("Stale recording")
+        return self._update(self.state.current)
 
     def stop(self, token: Execution):
         self._require("stop", token.attempt_id)
         self._pending(token, Step.RECORD)
-        return self._update(self.state.current, Step.SAVE, token.operation_id)
+        return self._update(self.state.current, Step.SAVE, token.media_id)
 
     def saved(self, token: Execution, recording_id: UUID, audio: AudioInfo):
         """AudioInfo comes from inspect_audio on the persisted recording."""
         if (
             token.step != Step.SAVE
             or token.attempt_id != self.state.attempt_id
-            or recording_id != token.operation_id
+            or recording_id != token.media_id
         ):
             raise ValueError("Wrong answer identity")
         for turn in self.state.turns:
@@ -420,7 +424,12 @@ class DialogueHandler:
 
     def generated(self, token: Execution, response: str):
         # The incoming edge on the next turn is also the previous turn's T fact.
-        if any(t.advance == token for t in self.state.turns):
+        edge = Advancement(token.turn_id, token.generation)
+        if (
+            token.step == Step.ADVANCE
+            and token.attempt_id == self.state.attempt_id
+            and any(t.advance == edge for t in self.state.turns)
+        ):
             return self.state
         self._pending(token, Step.ADVANCE)
         try:
@@ -431,7 +440,7 @@ class DialogueHandler:
             question.encode("utf-8")
         except (ValueError, TypeError, RecursionError):
             return self.failed(token, "INVALID_QUESTION")
-        return self._update(Turn(uuid4(), question, None, advance=token), Step.TTS)
+        return self._update(Turn(uuid4(), question, None, advance=edge), Step.TTS)
 
     def synthesized(self, token: Execution, audio_id: UUID):
         self._pending(token, Step.TTS)
@@ -444,21 +453,27 @@ class DialogueHandler:
         if not code.strip() or token.step == Step.RECORD:
             raise ValueError("Expected technical failure")
         if token.step == Step.REPLAY:
-            failed = replace(token, error=code, retries_left=0)
-            turn = self.state.current
-            return self._update(replace(turn, failed_replays=(*turn.failed_replays, failed)))
+            return self._update(self.state.current)
         if token.retries_left:
-            return replace(
-                self.state,
-                operation=replace(token, execution_id=uuid4(), retries_left=token.retries_left - 1),
-            )
+            return self._resume(token, token.retries_left - 1)
         return replace(self.state, operation=replace(token, error=code))
 
     def retry(self, token: Execution):
         self._require("retry", token.attempt_id)
         if token != self.state.operation:
             raise ValueError("Stale retry")
-        return self._update(self.state.current, token.step, token.operation_id)
+        return self._resume(token, self.automatic_retries)
+
+    def _resume(self, token: Execution, retries_left: int):
+        # Each technical playback has its own Playback row. Upload keeps its Recording.
+        resumed = replace(
+            token,
+            media_id=uuid4() if token.step == Step.PLAY else token.media_id,
+            generation=token.generation + 1,
+            retries_left=retries_left,
+            error=None,
+        )
+        return replace(self.state, operation=resumed)
 
     def request_finish(self, expected_attempt_id: UUID):
         """Ordered immutable manifest for the caller's explicit submission transaction."""
