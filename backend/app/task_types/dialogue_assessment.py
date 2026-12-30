@@ -28,7 +28,7 @@ def start_playback(repo, *, turn_id, request_id, kind, retry_of_id, help_request
     if (
         not turn_id
         or help_request_id
-        or kind not in ("INITIAL_PROMPT", "USER_REPLAY", "TECHNICAL_RETRY")
+        or kind not in ("GUIDE", "INITIAL_PROMPT", "USER_REPLAY", "TECHNICAL_RETRY")
     ):
         raise ValueError("Invalid dialogue playback")
     if kind == "TECHNICAL_RETRY":
@@ -51,13 +51,15 @@ def start_playback(repo, *, turn_id, request_id, kind, retry_of_id, help_request
                 raise ValueError("Playback retry conflicts")
             return existing
         op = _current_media(handler, retry_of_id)
-        if op.step != Step.PLAY:
+        if op.step not in (Step.GUIDE, Step.PLAY):
             raise ValueError("Not a required delivery")
         repo.retry(op, store=store, request_id=request_id)
     else:
         if retry_of_id:
             raise ValueError("Unexpected retry target")
-        repo.play(turn_id, request_id, replay=kind == "USER_REPLAY", store=store)
+        repo.play(
+            turn_id, request_id, replay=kind == "USER_REPLAY", guide=kind == "GUIDE", store=store
+        )
     return repo.requested_media(Playback, request_id, turn_id)
 
 
@@ -158,13 +160,15 @@ def project(repo, task, attempt, session_status, store):
     available = handler.allowed_actions
     actions = []
     error = "STEP_FAILED" if op and op.stopped else None
-    audio_id = turn.audio_id
+    audio_id = state.delivery_audio_id
     if audio_id and not turn.answer and attempt.status == "OPEN":
         try:
             repo.question_audio(state, store)
         except (ValueError, OSError):
             error = "AUDIO_UNAVAILABLE"
             audio_id = None
+    if "guide" in available and audio_id:
+        actions.append("START_GUIDE")
     if "play" in available and audio_id:
         actions.append("START_INITIAL_PROMPT")
     if "replay" in available and audio_id:
@@ -176,11 +180,11 @@ def project(repo, task, attempt, session_status, store):
     if "release_lost_recording" in available:
         actions.append("CANCEL_RECORDING")
     if "retry" in available:
-        if op.step != Step.PLAY:
+        if op.step not in (Step.GUIDE, Step.PLAY):
             actions.append("RETRY_DIALOGUE_STEP")
         elif audio_id:
             actions.append("RETRY_PLAYBACK")
-    if handler.pending_result and op.step in (Step.PLAY, Step.REPLAY):
+    if handler.pending_result and op.step in (Step.GUIDE, Step.PLAY, Step.REPLAY):
         actions.append("FINISH_PLAYBACK")
     if "restart" in available:
         actions.append("REDO_ATTEMPT")
@@ -196,8 +200,11 @@ def project(repo, task, attempt, session_status, store):
         "question": turn.question,
         "source": turn.source,
         "audio_id": audio_id,
+        "guide_complete": state.guide_complete,
         "initial_playback_id": turn.initial,
-        "playback_in_progress": bool(op and op.step in (Step.PLAY, Step.REPLAY) and not op.stopped),
+        "playback_in_progress": bool(
+            op and op.step in (Step.GUIDE, Step.PLAY, Step.REPLAY) and not op.stopped
+        ),
         "recording_in_progress": bool(op and op.step in (Step.RECORD, Step.SAVE)),
         "accepted_recording_id": turn.answer.recording_id if turn.answer else None,
         "replay_count": state.replay_count,

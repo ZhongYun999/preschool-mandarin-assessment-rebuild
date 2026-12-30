@@ -1,11 +1,15 @@
 """Session-authorized Dialogue. Model results enter through the transaction port only."""
 
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier, Event
 from uuid import UUID, uuid4
 
 import pytest
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_assessment_http import access, issue
 from test_assessment_session import create
@@ -116,6 +120,8 @@ def test_http_rounds(api, monkeypatch):
         state = a.state()
         d = state["dialogue"]
         assert d["current_round"] == i + 1 and d["completed_rounds"] == i
+        assert state["guide_complete"]
+        a.play("forbidden-guide", "GUIDE", 409)
         assert d["checkpoint"] == "Q" and not state["initial_prompt_complete"]
         assert d["question"] == ("again?" if i else QUESTION)
         assert d["source"] == ("LLM" if i else "PRESET")
@@ -442,3 +448,201 @@ def test_unknown_playback_and_cancelled_upload_cannot_change_checkpoint(api):
     )
     assert a.upload({"recording_id": str(op.media_id)}).status_code == 200
     assert a.state()["dialogue"]["checkpoint"] == "A"
+
+
+GUIDE = "Listen to the questions first."
+
+
+@pytest.fixture
+def guided(db, bank, tmp_path, client):
+    flow = Flow(db, bank, tmp_path, 2, guide=GUIDE)
+    app.dependency_overrides[get_audio_store] = lambda: flow.audio
+    app.dependency_overrides[get_recording_store] = lambda: flow.upload[-1]
+    return Api(db, client, flow)
+
+
+def test_required_guide_is_independent_of_questions(guided):
+    a = guided
+    content = a.client.get(a.url + "/content", headers=a.headers).json()
+    initial = a.state()
+    assert initial["guide_complete"] is False
+    assert initial["allowed_actions"] == ["START_GUIDE", "REDO_ATTEMPT"]
+    assert initial["dialogue"]["question"] == QUESTION
+    assert initial["dialogue"]["audio_url"] == content["audio"]["guide"]
+    a.play(code=409)
+    a.record(code=409)
+    a.play("early", "USER_REPLAY", 409)
+    guide = a.play("guide", "GUIDE")
+    assert guide == a.play("guide", "GUIDE")
+    assert guide["audio_url"] == content["audio"]["guide"]
+    assert a.state()["playback_in_progress"]
+    a.play("busy", code=409)
+    a.record(code=409)
+    a.finish(guide, False)
+    assert not a.state()["guide_complete"]
+    assert "RETRY_PLAYBACK" in a.state()["allowed_actions"]
+    a.play("repeat", "GUIDE", 409)
+    a.play(code=409)
+    recovered = a.play("recover", "TECHNICAL_RETRY", retry_of_id=guide["playback_id"])
+    assert recovered == a.play("recover", "TECHNICAL_RETRY", retry_of_id=guide["playback_id"])
+    assert recovered["audio_id"] == guide["audio_id"]
+    a.finish(guide, True, 409)
+    assert a.finish(recovered) == a.finish(recovered)
+    state = a.state()
+    assert state == a.state() and state["guide_complete"]
+    assert not state["initial_prompt_complete"]
+    assert state["dialogue"]["initial_playback_id"] is None
+    assert state["allowed_actions"] == ["START_INITIAL_PROMPT", "REDO_ATTEMPT"]
+    a.record(code=409)
+    a.play("again", "GUIDE", 409)
+    first = a.play()
+    assert first["audio_url"] == content["audio"]["prompt"]
+    assert a.state()["dialogue"]["operation"]["generation"] == 0
+    a.finish(first, False)
+    assert a.state()["guide_complete"]
+    a.play("wrong", "TECHNICAL_RETRY", 409, retry_of_id=guide["playback_id"])
+    fixed = a.play("retry", "TECHNICAL_RETRY", retry_of_id=first["playback_id"])
+    assert fixed["audio_id"] == first["audio_id"] != guide["audio_id"]
+    a.finish(fixed)
+    assert a.state()["dialogue"]["replay_count"] == 0
+    replay = a.play("replay", "USER_REPLAY")
+    assert replay["audio_id"] == first["audio_id"]
+    a.finish(replay)
+    r = a.record()
+    assert a.upload(r).status_code == 200
+    with Session(a.db) as s, s.begin():
+        repo = a.repo(s)
+        handler = repo.load()
+        assert handler.state.replay_count == 1
+        llm = repo.recognized(handler.state.operation, UUID(r["recording_id"]), SILENT)
+        context = repo.load().followup_input(llm.operation, system_prompt="live")
+        assert [x["question"] for x in context["history"]] == [QUESTION]
+        assert GUIDE not in str(context)
+        tts = repo.generated(llm.operation, NEXT)
+        repo.synthesized(tts.operation, a.flow.questions, a.flow.audio)
+    second = a.state()
+    a.turn = second["dialogue"]["turn_id"]
+    assert second["guide_complete"] and second["dialogue"]["completed_rounds"] == 1
+    assert second["allowed_actions"] == ["START_INITIAL_PROMPT", "REDO_ATTEMPT"]
+    a.play("later", "GUIDE", 409)
+    a.finish(a.play("second"))
+    assert a.state()["dialogue"]["replay_count"] == 1
+    fresh = a.redo()
+    a.finish(recovered, True, 409)
+    assert a.state()["allowed_actions"] == ["START_GUIDE", "REDO_ATTEMPT"]
+    a.aid = fresh["attempt_id"]
+    a.turn = a.state()["dialogue"]["turn_id"]
+    a.play("wrong-attempt", "TECHNICAL_RETRY", 409, retry_of_id=guide["playback_id"])
+
+
+def test_guide_database_guards(guided):
+    a = guided
+    content = a.client.get(a.url + "/content", headers=a.headers).json()["audio"]
+    guide, prompt = (content[k].split("/")[-1] for k in ("guide", "prompt"))
+
+    def rejected(kind, audio, retry=None):
+        with pytest.raises(DBAPIError), a.db.begin() as conn:
+            conn.execute(
+                text("""INSERT INTO playbacks
+               (playback_id,attempt_id,dialogue_turn_id,dialogue_sequence,request_id,kind,status,audio_id,retry_of_id)
+               VALUES(gen_random_uuid(),:aid,:tid,100,'invalid',:kind,'STARTED',:audio,:retry)"""),
+                {"aid": a.aid, "tid": a.turn, "kind": kind, "audio": audio, "retry": retry},
+            )
+
+    def reject_recording():
+        with pytest.raises(DBAPIError, match="requires completed question"), a.db.begin() as conn:
+            conn.execute(
+                text("""INSERT INTO recordings
+              (recording_id,attempt_id,dialogue_turn_id,request_id,status)
+              VALUES(gen_random_uuid(),:aid,:tid,'early','STARTED')"""),
+                {"aid": a.aid, "tid": a.turn},
+            )
+
+    reject_recording()
+    rejected("INITIAL_PROMPT", prompt)
+    rejected("GUIDE", prompt)
+    rejected("USER_REPLAY", guide)
+    failed = a.play("guide", "GUIDE")
+    a.finish(failed, False)
+    rejected("TECHNICAL_RETRY", prompt, failed["playback_id"])
+    a.finish(a.play("retry", "TECHNICAL_RETRY", retry_of_id=failed["playback_id"]))
+    reject_recording()
+    rejected("GUIDE", guide)
+    rejected("INITIAL_PROMPT", guide)
+
+
+@pytest.mark.db_isolated
+def test_guide_migration_does_not_invent_delivery(guided):
+    a = guided
+    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    with a.db.connect() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0030_dialogue")
+        pid = uuid4()
+        conn.execute(
+            text("""INSERT INTO playbacks
+            (playback_id,attempt_id,dialogue_turn_id,dialogue_sequence,request_id,kind,status,audio_id)
+            SELECT :pid,:aid,:turn,1,'legacy','INITIAL_PROMPT','STARTED',f.audio_id
+            FROM fixed_audio_requests f JOIN session_tasks t USING(paper_entry_id)
+            WHERE t.session_task_id=:tid AND f.role='prompt' """),
+            {"pid": pid, "aid": UUID(a.aid), "turn": UUID(a.turn), "tid": a.tid},
+        )
+        conn.execute(
+            text("UPDATE playbacks SET status='COMPLETED' WHERE playback_id=:pid"), {"pid": pid}
+        )
+        conn.commit()
+        command.upgrade(config, "head")
+        conn.commit()
+        state = a.state()
+        assert state["dialogue"]["error"] == "DIALOGUE_FACTS_UNAVAILABLE"
+        assert not state["guide_complete"] and state["allowed_actions"] == ["REDO_ATTEMPT"]
+        a.record(code=409)
+        assert conn.execute(text("SELECT playback_id,kind,status FROM playbacks")).all() == [
+            (pid, "INITIAL_PROMPT", "COMPLETED")
+        ]
+        conn.commit()
+        a.aid = a.redo()["attempt_id"]
+        a.turn = a.state()["dialogue"]["turn_id"]
+        a.finish(a.play("new", "GUIDE"))
+        with pytest.raises(DBAPIError, match="cannot discard dialogue guide history"):
+            command.downgrade(config, "0030_dialogue")
+        conn.rollback()
+        assert a.state()["guide_complete"]
+
+
+def test_guide_audio_integrity_is_scoped_to_active_delivery(
+    db, bank, tmp_path, client, monkeypatch
+):
+    from test_fixed_audio import Synth
+
+    from app.media.fixed_audio import AudioData, FixedAudio
+
+    # The default fake synthesizer gives E and F identical content-addressed files.
+    synthesize = Synth.synthesize
+
+    def distinct(self, source_text, config):
+        result = synthesize(self, source_text, config)
+        if source_text == GUIDE:
+            return AudioData(result.data[:-1] + bytes([result.data[-1] ^ 1]), result.media_type)
+        return result
+
+    monkeypatch.setattr(Synth, "synthesize", distinct)
+    flow = Flow(db, bank, tmp_path, 2, guide=GUIDE)
+    app.dependency_overrides[get_audio_store] = lambda: flow.audio
+    a = Api(db, client, flow)
+    with Session(a.db) as s, s.begin():
+        state = a.repo(s).load().state
+        path = a.flow.audio.root / s.get(FixedAudio, state.prompt.guide_audio_id).storage_ref
+    original = path.read_bytes()
+    guide = a.play("E", "GUIDE")
+    path.write_bytes(b"bad audio")
+    a.finish(guide, True, 409)
+    a.finish(guide, False)
+    assert a.state()["allowed_actions"] == ["REDO_ATTEMPT"]
+    path.write_bytes(original)
+    retry = a.play("retry", "TECHNICAL_RETRY", retry_of_id=guide["playback_id"])
+    a.finish(retry)
+    path.unlink()
+    assert a.state()["guide_complete"]
+    a.finish(a.play())
+    assert a.state()["initial_prompt_complete"]

@@ -112,7 +112,7 @@ def session_state(
             actions, dialogue = dialogue_assessment.project(
                 repo, task, attempt, owner.status, store
             )
-            guide_complete = True
+            guide_complete = dialogue.pop("guide_complete", False)
             initial_complete = bool(dialogue.get("initial_playback_id"))
             playback_in_progress = dialogue.pop("playback_in_progress", False)
             recording_in_progress = dialogue.pop("recording_in_progress", False)

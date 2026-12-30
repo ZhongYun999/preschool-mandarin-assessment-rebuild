@@ -34,39 +34,58 @@ class Resource:
     media_type: str
 
 
-def _restore_turn(row, audio, prompt, plays, saved):
+def _restore_turn(row, audio, prompt, plays, saved, op):
     first = row.position == 1
     if first and audio:
         raise ValueError("Unexpected dynamic audio")
     audio_id = prompt.audio_id if first else audio.audio_id if audio else None
-    initial = None
+    guide = initial = original = None
+    generation = 0
     replays = []
-    original = None
     for sequence, p in enumerate(plays, 1):
         if p.status == "STARTED" and sequence != len(plays):
             raise ValueError("Unresolved earlier playback")
+        needs_guide = first and prompt.guide_audio_id is not None and guide is None
+        target = prompt.guide_audio_id if needs_guide else audio_id
+        expected = (target, None) if first else (None, target)
         if (
             p.dialogue_sequence != sequence
-            or not audio_id
-            or (p.audio_id, p.dialogue_audio_id)
-            != ((audio_id, None) if first else (None, audio_id))
+            or not target
+            or (p.audio_id, p.dialogue_audio_id) != expected
         ):
             raise ValueError("Wrong playback sequence or audio")
-        if p.kind == "USER_REPLAY":
-            if not initial:
-                raise ValueError("Replay before initial delivery")
+        if initial:
+            if p.kind != "USER_REPLAY":
+                raise ValueError("Duplicate initial playback")
             if p.status == "COMPLETED":
                 replays.append(p.playback_id)
-        else:
-            if (
-                initial
-                or (original is None and p.kind != "INITIAL_PROMPT")
-                or (original and (p.kind != "TECHNICAL_RETRY" or p.retry_of_id != original))
-            ):
-                raise ValueError("Broken initial playback chain")
-            original = original or p.playback_id
-            if p.status == "COMPLETED":
+            continue
+        if original is None:
+            if p.kind != ("GUIDE" if needs_guide else "INITIAL_PROMPT"):
+                raise ValueError("Missing required playback")
+            original = p.playback_id
+        elif p.kind != "TECHNICAL_RETRY" or p.retry_of_id != original:
+            raise ValueError("Broken initial playback chain")
+        if p.status == "COMPLETED":
+            if needs_guide:
+                guide = p.playback_id
+                original = None
+                generation = 0
+            else:
                 initial = p.playback_id
+        else:
+            generation += 1
+    if (
+        generation
+        and not initial
+        and (
+            not op
+            or op.turn_id != row.turn_id
+            or op.generation != generation - 1
+            or op.media_id != plays[-1].playback_id
+        )
+    ):
+        raise ValueError("Missing initial playback progress")
     recognition = None
     if row.evidence_id:
         recognition = Recognition(row.evidence_id, row.semantic, row.transcript, row.reason)
@@ -79,7 +98,7 @@ def _restore_turn(row, audio, prompt, plays, saved):
         except TypeError as exc:
             raise ValueError("Invalid recording inspection") from exc
         answer = Answer(saved.recording_id, info, recognition)
-    return Turn(
+    return guide, Turn(
         row.turn_id,
         prompt.prompt_text if first else row.question,
         audio_id,
@@ -117,26 +136,35 @@ class DialogueStore:
         revision = _revision(self.db, task)
         if revision.task_type != "dialogue":
             raise ValueError("Not a dialogue")
-        fixed = self.db.scalar(
-            select(FixedAudio)
-            .where(FixedAudio.paper_entry_id == task.paper_entry_id, FixedAudio.role == "prompt")
-            .execution_options(populate_existing=True)
-        )
-        if (
-            not fixed
-            or fixed.status != "READY"
-            or fixed.task_revision_id != revision.task_revision_id
-            or fixed.source_text != revision.prompt_text
-            or fixed.text_sha256 != text_hash(revision.prompt_text)
-        ):
-            raise ValueError("Missing or inconsistent frozen prompt")
+        fixed = {
+            row.role: row
+            for row in self.db.scalars(
+                select(FixedAudio)
+                .where(FixedAudio.paper_entry_id == task.paper_entry_id)
+                .execution_options(populate_existing=True)
+            )
+        }
+        expected = {"prompt": revision.prompt_text}
+        if revision.guide_text:
+            expected["guide"] = revision.guide_text
+        for role, source in expected.items():
+            resource = fixed.get(role)
+            if (
+                not resource
+                or resource.status != "READY"
+                or resource.task_revision_id != revision.task_revision_id
+                or resource.source_text != source
+                or resource.text_sha256 != text_hash(source)
+            ):
+                raise ValueError("Missing or inconsistent frozen audio")
         return FrozenPrompt(
             task.paper_entry_id,
             revision.task_revision_id,
             revision.prompt_text,
-            fixed.audio_id,
+            fixed["prompt"].audio_id,
             revision.target_rounds,
             revision.ai_followup_scope,
+            fixed["guide"].audio_id if revision.guide_text else None,
         )
 
     def _rows(self, model):
@@ -213,7 +241,11 @@ class DialogueStore:
                     (
                         p.dialogue_turn_id,
                         p.playback_id,
-                        Step.REPLAY if p.kind == "USER_REPLAY" else Step.PLAY,
+                        Step.REPLAY
+                        if p.kind == "USER_REPLAY"
+                        else Step.GUIDE
+                        if p.audio_id and p.audio_id == prompt.guide_audio_id
+                        else Step.PLAY,
                     )
                 )
         answers = {}
@@ -232,7 +264,7 @@ class DialogueStore:
                 )
         expected = []
         if op and op.media_id:
-            if op.step == Step.PLAY and op.stopped:
+            if op.step in (Step.GUIDE, Step.PLAY) and op.stopped:
                 history = plays.get(op.turn_id)
                 if (
                     not history
@@ -245,24 +277,17 @@ class DialogueStore:
         if active != expected:
             raise ValueError("Inconsistent media operation")
         turns = []
+        guide = None
         for position, (row, audio) in enumerate(rows, 1):
             if row.position != position:
                 raise ValueError("Missing dialogue turn")
-            turns.append(
-                _restore_turn(
-                    row, audio, prompt, plays.get(row.turn_id, ()), answers.get(row.turn_id)
-                )
+            receipt, turn = _restore_turn(
+                row, audio, prompt, plays.get(row.turn_id, ()), answers.get(row.turn_id), op
             )
-        if (
-            turns
-            and not turns[-1].initial
-            and plays.get(turns[-1].turn_id)
-            and (
-                not op or op.step != Step.PLAY or op.generation != len(plays[turns[-1].turn_id]) - 1
-            )
-        ):
-            raise ValueError("Missing initial playback progress")
-        state = Dialogue(self.attempt_id, prompt, tuple(turns), op)
+            if position == 1:
+                guide = receipt
+            turns.append(turn)
+        state = Dialogue(self.attempt_id, prompt, tuple(turns), op, guide)
         return DialogueHandler(
             state,
             access or Access("IN_PROGRESS", self.attempt_id, "OPEN"),
@@ -291,7 +316,7 @@ class DialogueStore:
             if not audio or audio.turn_id != turn.turn_id:
                 raise ValueError("Missing question audio")
             return store.read(audio.storage_ref, audio.sha256), audio.media_type
-        fixed = self.db.get(FixedAudio, turn.audio_id)
+        fixed = self.db.get(FixedAudio, state.delivery_audio_id)
         return store.read(fixed.storage_ref, fixed.content_sha256), fixed.media_type
 
     def _playback(self, state, request_id, previous=None):
@@ -303,7 +328,9 @@ class DialogueStore:
             .order_by(Playback.dialogue_sequence.desc())
             .limit(1)
         )
-        kind = "USER_REPLAY" if op.step == Step.REPLAY else "INITIAL_PROMPT"
+        kind = {Step.REPLAY: "USER_REPLAY", Step.GUIDE: "GUIDE", Step.PLAY: "INITIAL_PROMPT"}[
+            op.step
+        ]
         self.db.add(
             Playback(
                 playback_id=op.media_id,
@@ -314,20 +341,30 @@ class DialogueStore:
                 status="STARTED",
                 kind="TECHNICAL_RETRY" if previous else kind,
                 retry_of_id=(previous.retry_of_id or previous.playback_id) if previous else None,
-                audio_id=None if turn.advance else turn.audio_id,
+                audio_id=None if turn.advance else state.delivery_audio_id,
                 dialogue_audio_id=turn.audio_id if turn.advance else None,
             )
         )
         return self._persist(state)
 
-    def play(self, turn_id: UUID, request_id: str, *, replay: bool, store: AudioStore):
+    def play(
+        self,
+        turn_id: UUID,
+        request_id: str,
+        *,
+        replay: bool,
+        store: AudioStore,
+        guide: bool = False,
+    ):
         handler = self.load()
         existing = self.requested_media(Playback, request_id, turn_id)
         if existing:
-            if existing.kind != ("USER_REPLAY" if replay else "INITIAL_PROMPT"):
+            if existing.kind != (
+                "GUIDE" if guide else "USER_REPLAY" if replay else "INITIAL_PROMPT"
+            ):
                 raise ValueError("Playback request conflicts")
             return handler.state
-        state = handler.play(turn_id, replay=replay)
+        state = handler.play(turn_id, replay=replay, guide=guide)
         self.question_audio(state, store)
         return self._playback(state, request_id)
 
@@ -336,7 +373,7 @@ class DialogueStore:
         state = handler.delivered(token)
         if state is handler.state:
             return state
-        self.question_audio(state, store)
+        self.question_audio(handler.state, store)
         self.db.get(Playback, token.media_id).status = "COMPLETED"
         return self._persist(state)
 
@@ -467,7 +504,7 @@ class DialogueStore:
     def failed(self, token: Execution, code: str, *, store: AudioStore | None = None):
         handler = self.load()
         state = handler.failed(token, code)
-        if token.step in (Step.PLAY, Step.REPLAY):
+        if token.step in (Step.GUIDE, Step.PLAY, Step.REPLAY):
             old = self.db.get(Playback, token.media_id)
             if state.operation and not state.operation.stopped:
                 if store is None:
@@ -487,7 +524,7 @@ class DialogueStore:
         self, token: Execution, *, store: AudioStore | None = None, request_id: str | None = None
     ):
         state = self.load().retry(token)
-        if token.step == Step.PLAY:
+        if token.step in (Step.GUIDE, Step.PLAY):
             if store is None:
                 raise ValueError("Playback recovery needs audio store")
             self.question_audio(state, store)

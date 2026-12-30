@@ -59,7 +59,7 @@ class Playback(Base):
         CheckConstraint(
             """(dialogue_turn_id IS NULL AND dialogue_audio_id IS NULL AND dialogue_sequence IS NULL)
            OR (dialogue_turn_id IS NOT NULL AND guidance_audio_id IS NULL AND dialogue_sequence IS NOT NULL AND dialogue_sequence>0
-           AND kind IN ('INITIAL_PROMPT','TECHNICAL_RETRY','USER_REPLAY'))""",
+           AND kind IN ('GUIDE','INITIAL_PROMPT','TECHNICAL_RETRY','USER_REPLAY'))""",
             name="ck_dialogue_playback",
         ),
     )
