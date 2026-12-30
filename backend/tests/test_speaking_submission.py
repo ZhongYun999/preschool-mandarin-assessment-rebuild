@@ -238,7 +238,53 @@ def test_submission_competing_operations(db, client, flow, competition):
         assert len(rows) <= 1
 
 
-def test_missing_audio_rejects_submission_without_sealing(db, client, flow):
+def test_session_queries_skip_sealed_recording_verification(db, client, flow, monkeypatch):
+    from app.api.assessment_repetition import get_recording_store
+    from app.main import app
+
+    root, base, headers, aid = ready(client, flow)
+    assert policy(client, 0.001).status_code == 200
+    recognize(db, client, root, base, headers, aid, "one", "NO_TEXT")
+    recognize(db, client, root, base, headers, aid, "two")
+    store = app.dependency_overrides[get_recording_store]()
+    verify = store.verify
+    calls = []
+
+    def tracked(ref, digest):
+        calls.append((ref, digest))
+        return verify(ref, digest)
+
+    monkeypatch.setattr(store, "verify", tracked)
+    before = client.get(root, headers=headers).json()["tasks"][0]
+    assert "FINISH_SPEAKING" in before["allowed_actions"]
+    assert len(calls) == 2
+    calls.clear()
+    response = finish(client, base, headers, aid)
+    assert response.status_code == 200
+    submission_id = response.json()["submission_id"]
+    with Session(db) as session:
+        frozen = session.get(Submission, UUID(submission_id)).inputs["segments"]
+        assert len(frozen) == 2
+        assert calls == [(item["storage_ref"], item["sha256"]) for item in frozen]
+    calls.clear()
+    first = client.get(root, headers=headers).json()
+    assert client.get(root, headers=headers).json() == first
+    sealed = first["tasks"][0]
+    assert sealed["attempt_status"] == "SEALED"
+    assert sealed["allowed_actions"] == ["REDO_ATTEMPT"]
+    assert sealed["speaking"] == {
+        **before["speaking"],
+        "phase": "SEALED",
+        "submission_id": submission_id,
+        "submission_status": "ACCEPTED",
+        "finish_eligible": False,
+        "finish_unavailable_reason": "ATTEMPT_NOT_OPEN",
+    }
+    assert len(calls) == 0
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
+def test_unavailable_audio_rejects_submission_without_sealing(db, client, flow, damage):
     from app.api.assessment_repetition import get_recording_store
     from app.main import app
     from app.media.recording import Recording
@@ -248,12 +294,20 @@ def test_missing_audio_rejects_submission_without_sealing(db, client, flow):
     item = recognize(db, client, root, base, headers, aid, "record")
     with Session(db) as session:
         record = session.get(Recording, UUID(item["recording_id"]))
-        (app.dependency_overrides[get_recording_store]().root / record.storage_ref).unlink()
+        path = app.dependency_overrides[get_recording_store]().root / record.storage_ref
+    assert (
+        "FINISH_SPEAKING" in client.get(root, headers=headers).json()["tasks"][0]["allowed_actions"]
+    )
+    if damage == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(b"corrupt")
     state = client.get(root, headers=headers).json()["tasks"][0]
     assert (
         not state["speaking"]["finish_eligible"]
         and state["speaking"]["finish_unavailable_reason"] == "RECORDING_UNAVAILABLE"
     )
+    assert "FINISH_SPEAKING" not in state["allowed_actions"]
     assert finish(client, base, headers, aid).status_code == 409
     with Session(db) as session:
         assert session.scalar(select(Submission).where(Submission.attempt_id == UUID(aid))) is None
