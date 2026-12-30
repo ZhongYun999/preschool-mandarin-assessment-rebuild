@@ -382,3 +382,32 @@ def test_other_task_type_cannot_submit_as_instruction(db, bank, tmp_path):
     ctx = {"session_id": sid, "session_task_id": tid, "attempt_id": aid}
     with pytest.raises(ValueError, match="Invalid instruction"), Session(db) as s, s.begin():
         submit(s, ctx)
+
+
+@pytest.mark.db_isolated
+def test_dialogue_migration_preserves_public_media(db, context):
+    deliver(db, context)
+    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    with db.connect() as conn:
+        config.attributes["connection"] = conn
+        query = text("SELECT playback_id,audio_id,status FROM playbacks ORDER BY request_id")
+        before = conn.execute(query).all()
+        conn.commit()
+        command.downgrade(config, "0029_asr_diagnostics")
+        rid = uuid4()
+        conn.execute(
+            text(
+                "INSERT INTO recordings (recording_id,attempt_id,request_id,status) VALUES (:rid,:aid,'legacy','STARTED')"
+            ),
+            {"rid": rid, "aid": context["attempt_id"]},
+        )
+        conn.execute(
+            text("UPDATE recordings SET status='CANCELLED' WHERE recording_id=:rid"), {"rid": rid}
+        )
+        conn.commit()
+        command.upgrade(config, "head")
+        assert conn.execute(query).all() == before
+        assert conn.execute(
+            text("SELECT status,dialogue_turn_id FROM recordings WHERE recording_id=:rid"),
+            {"rid": rid},
+        ).one() == ("CANCELLED", None)

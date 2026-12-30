@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import (
     CheckConstraint,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Text,
     UniqueConstraint,
@@ -12,14 +13,31 @@ from sqlalchemy import (
     select,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.database import Base
+from app.task_types import dialogue_models  # noqa: F401
 
 
 class Recording(Base):
     __tablename__ = "recordings"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["attempt_id", "dialogue_turn_id"],
+            ["dialogue_turns.attempt_id", "dialogue_turns.turn_id"],
+            name="fk_recording_dialogue",
+        ),
+        Index(
+            "uq_dialogue_answer",
+            "dialogue_turn_id",
+            unique=True,
+            postgresql_where=text("dialogue_turn_id IS NOT NULL AND status='SAVED'"),
+        ),
+        CheckConstraint(
+            "(dialogue_turn_id IS NOT NULL AND status='SAVED') = (dialogue_inspection IS NOT NULL)",
+            name="ck_dialogue_inspection",
+        ),
         UniqueConstraint("attempt_id", "request_id", name="uq_recording_request"),
         CheckConstraint("status IN ('STARTED', 'SAVED', 'CANCELLED')", name="ck_recording_status"),
         CheckConstraint(
@@ -35,6 +53,8 @@ class Recording(Base):
             postgresql_where=text("status = 'STARTED'"),
         ),
     )
+    dialogue_turn_id: Mapped[UUID | None]
+    dialogue_inspection: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     recording_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
     attempt_id: Mapped[UUID] = mapped_column(ForeignKey("attempts.attempt_id"), nullable=False)
     request_id: Mapped[str] = mapped_column(Text, nullable=False)
