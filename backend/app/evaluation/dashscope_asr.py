@@ -38,6 +38,28 @@ def _failure(status, code):
     return None
 
 
+def process_requirement(tools, region, workspace):
+    parameters = {
+        "model": MODEL,
+        "region": region,
+        "workspace": workspace,
+        "enable_itn": True,
+        "language": "zh",
+        "audio_spec": {
+            "container": "wav",
+            "codec": "pcm_s16le",
+            "sample_rate": 16000,
+            "channels": 1,
+            "processing_version": "1",
+            "ffmpeg_version": tools.version(),
+            "ffprobe_version": tools.version(probe=True),
+        },
+    }
+    if not valid_parameters(parameters):
+        raise ValueError("Invalid provider configuration")
+    return {"source": SOURCE, "version": VERSION, "parameters": parameters}
+
+
 class DashScopeASR:
     def __init__(
         self,

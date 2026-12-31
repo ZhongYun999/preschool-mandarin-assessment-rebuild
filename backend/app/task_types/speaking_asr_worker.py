@@ -12,8 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.database import create_database_engine
-from app.evaluation.asr_contract import MODEL, SOURCE, VERSION, valid_parameters
-from app.evaluation.dashscope_asr import DashScopeASR
+from app.evaluation.dashscope_asr import DashScopeASR, process_requirement
 from app.evaluation.dashscope_diagnostic import ASROutcomeUnknown
 from app.evaluation.worker import AdapterResult, InputSnapshot, KnownFailure
 from app.media.audio_inspection import AudioTools
@@ -263,25 +262,7 @@ def main():
     parser.add_argument("--workspace", required=True)
     args = parser.parse_args()
     tools = AudioTools()
-    parameters = {
-        "model": MODEL,
-        "region": args.region,
-        "workspace": args.workspace,
-        "enable_itn": True,
-        "language": "zh",
-        "audio_spec": {
-            "container": "wav",
-            "codec": "pcm_s16le",
-            "sample_rate": 16000,
-            "channels": 1,
-            "processing_version": "1",
-            "ffmpeg_version": tools.version(),
-            "ffprobe_version": tools.version(probe=True),
-        },
-    }
-    if not valid_parameters(parameters):
-        raise ValueError("Invalid provider configuration")
-    requirement = {"source": SOURCE, "version": VERSION, "parameters": parameters}
+    requirement = process_requirement(tools, args.region, args.workspace)
     engine = create_database_engine()
     try:
         with Session(engine) as s, s.begin():
