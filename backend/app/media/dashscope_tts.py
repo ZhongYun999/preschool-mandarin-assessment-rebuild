@@ -20,7 +20,8 @@ class DashScopeSynthesizer:
         self._factory = client_factory
         self.last_diagnostic = None
 
-    def validate(self, config: dict) -> None:
+    @staticmethod
+    def validate_settings(config: dict) -> None:
         permitted = {
             "provider",
             "model",
@@ -60,6 +61,9 @@ class DashScopeSynthesizer:
             for k in ("region", "workspace")
         ):
             raise TTSError("invalid_config")
+
+    def validate(self, config: dict) -> None:
+        self.validate_settings(config)
         if not os.environ.get("DASHSCOPE_API_KEY", "").strip():
             raise TTSError("missing_credentials")
 

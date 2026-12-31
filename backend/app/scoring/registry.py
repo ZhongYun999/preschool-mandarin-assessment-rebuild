@@ -111,6 +111,9 @@ class Registry:
     def resolve(self, plugin_id: str, version: str) -> ScoringPlugin | None:
         return self._plugins.get((plugin_id, version))
 
+    def selectable_plugins(self) -> tuple[ScoringPlugin, ...]:
+        return tuple(plugin for plugin in self._plugins.values() if plugin.selectable)
+
     def requirements_for(self, plugin_id: str, version: str, task_type: str) -> list | None:
         requirements = json.loads(self._requirements[(plugin_id, version)])
         return requirements.get(task_type)

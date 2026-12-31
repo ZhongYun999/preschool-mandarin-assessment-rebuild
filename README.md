@@ -70,15 +70,38 @@ python -m unittest discover -s scripts -p 'test_*.py'
 
 原始 XLSX 与预览基线暂存在 `TASKBANK_PREVIEW_ROOT` 指定的私有持久目录，默认 `uploads/import-previews`，被 Git 忽略；配置目录应在所有服务实例间保持一致并限制操作系统访问权限。预览不会自动过期或清理，以支持重启与重试；后续需要运维安排清理，但不要删除仍需确认或重试的预览。
 
+## 教师试卷管理 API
+
+教师和管理员使用登录 Cookie，写请求附带 `X-CSRF-Token`。先通过 `GET /teacher/banks` 选题库，再通过 `GET /teacher/banks/{bank_id}/tasks` 选题。以下路径均以 `/teacher` 开头，`{paper_id}` 为试卷 ID。
+
+| 方法及路径 | 用途 |
+| --- | --- |
+| `GET /papers`、`GET /papers/{paper_id}` | 列表返回试卷状态、版本、评分插件及题量。详情附带正式题序和每题实际引用的修订。用条目的 `revision_url` 读取该修订的完整内容和图片 URL。 |
+| `POST /papers` | 使用 `bank_id`、`name` 和可选 `description` 创建草稿。 |
+| `PUT /papers/{paper_id}` | 保存草稿名称和说明，同时提交 `name` 和 `description`。清空说明时传 `null`。 |
+| `POST /papers/{paper_id}/entries` | 用 `task_id` 和未占用的 `position` 添加所属题库的最新修订。 |
+| `PUT /papers/{paper_id}/entries/{entry_id}` | 用 `task_id` 整题替换，位置保持原值。 |
+| `DELETE /papers/{paper_id}/entries/{entry_id}` | 移除条目，`expected_version` 放在查询参数中。 |
+| `PUT /papers/{paper_id}/entries/order` | 将全部条目 ID 按目标顺序放入 `entry_ids`。 |
+| `POST /papers/{paper_id}/copy` | 复制成独立草稿，保留实际修订、题序、评分版本及适用的冻结配置。 |
+| `GET /scoring/plugins` | 查看部署中可选的评分插件版本。未部署可选插件时返回空数组。 |
+| `PUT /papers/{paper_id}/scoring-plugin` | 选择服务器提供的 `plugin_id` 和 `implementation_version`。 |
+| `GET /papers/{paper_id}/publication-preflight` | 查询当前版本是否可发布，返回整卷和逐题的阻塞原因、固定音频角色和需新建记录的角色。 |
+| `POST /papers/{paper_id}/publish` | 在事务内重新校验并发布，冻结评分与评价合同，登记待准备的固定音频。 |
+
+编辑已有草稿、选评分插件及发布时传入上次读取的 `edit_version` 作为 `expected_version`。写操作成功时返回试卷详情和当前版本。版本过期返回 409，客户端应重新读取后再提交。发布被领域预检阻止时，409 响应的 `detail` 包含同一预检结构。已发布的试卷可以复制后编辑。
+
+发布成功后调用现有固定音频接口。确认 `GET /teacher/papers/{paper_id}/audio` 返回 `ready: true` 后，可通过 `POST /teacher/assessment/sessions` 创建正式场次，提交 `paper_id`、稳定的 `create_request_id` 和 `review_policy`，例如 `{"version":"v1","default_ratio":0}`。
+
 ## PR 检查
 
 PR 工作流始终运行文档检查及稳定的 `PR result` 汇总检查。纯 Markdown 修改不安装后端依赖；其他文件（包括依赖、迁移和 CI 配置）保守触发 Ruff、pytest 与 PostgreSQL 迁移检查。未来增加前端或其他模块时应扩展变更分类和对应任务；当前没有空任务。CI 不调用外部付费服务，也不运行全量端到端回归。
 
 ## 固定语音存储
 
-固定语音对象默认保存在 Git 忽略的 `uploads/fixed-audio`，可通过 `FIXED_AUDIO_ROOT` 指定私有目录。发布时调用方必须显式提供供应商、模型、音色、版本和语速；本阶段没有生产 TTS 默认配置。服务只冻结请求，音频由后续注入的合成器准备；未生成或文件校验失败时不可用于新 Session。
+固定语音对象默认保存在 Git 忽略的 `uploads/fixed-audio`，可通过 `FIXED_AUDIO_ROOT` 指定私有目录。教师试卷 API 从服务端环境变量 `FIXED_AUDIO_CONFIG_JSON` 读取配置，模型和音色由部署方填写。需要新建音频记录时，配置缺失或无效会阻止预检通过，发布返回 503。整卷复制继承的音频请求保留原配置。发布仅冻结非空 E 引导语和 F 题干的固定音频请求，由 Worker 异步合成。新场次要求音频已生成且文件校验通过。
 
-DashScope 固定音频 Worker 使用私有环境变量 `DASHSCOPE_API_KEY`，启动命令为 `python -m app.media.tts_worker`（从 `backend` 目录执行）。发布调用应显式冻结 `provider=dashscope`、模型、音色、`version=cosyvoice-sdk-v2`、语速、`format=wav` 和 `sample_rate`；可选地域和业务空间也必须由调用方明确提供。本阶段只支持 WAV，其他配置会明确拒绝，不会静默忽略。合成不会修改冻结的原文。
+配置字段包括 `provider=dashscope`、`model`、`voice`、`version=cosyvoice-sdk-v2`、`speed`、`format=wav` 和 `sample_rate`，以及可选的 `region` 和 `workspace`。DashScope 固定音频 Worker 单独从私有环境变量 `DASHSCOPE_API_KEY` 读取凭据，从 `backend` 目录用 `python -m app.media.tts_worker` 启动。
 
 教师管理接口 `GET /teacher/papers/{paper_id}/audio` 查询任务和诊断，`POST /teacher/papers/{paper_id}/audio/prepare` 返回等待独立 Worker 扫描的提示；202 不表示已扫描、已开始生成或已立即排队。`POST /teacher/papers/{paper_id}/audio/{audio_id}/retry` 授权重试，`GET /teacher/papers/{paper_id}/audio/{audio_id}/content` 校验后试听。这些音频管理接口需要教师或管理员登录。外呼结果不明确时需在重试请求中明确传入 `accept_unknown=true`，因为可能已经产生费用；不存在外部调用恰好一次的保证。已完成音频的文件损坏或丢失会阻止使用，不会自动重合成或覆盖历史资源。
 
