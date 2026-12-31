@@ -11,7 +11,7 @@ test('服务端动作控制必要播放恢复、主动重播、上传与提交',
   createElement: () => ({}),
   getElementById(id) {
    if (!elements.has(id)) elements.set(id, {
-    options: [], addEventListener(_, fn) { this.click = fn; },
+    options: [], removeAttribute() {}, addEventListener(_, fn) { this.click = fn; },
     replaceChildren(...items) { this.options = items; }
    });
    return elements.get(id);
@@ -24,14 +24,15 @@ test('服务端动作控制必要播放恢复、主动重播、上传与提交',
  const task = {session_task_id:'t', attempt_id:'a', task_type:'qa', allowed_actions:[]};
  const plays = [{kind:'USER_REPLAY', status:'FAILED', playback_id:'old'}];
  const diagnostic = {mode:'qwen', frozen_task:{}, jobs:[], paid_enabled:true};
- const fetch = async url => {
+ const fetch = async (url,opts) => {
+  if(opts.method==='POST') requests.push([url,JSON.parse(opts.body)]);
   const json = url.endsWith('/attempt') ? {playbacks:plays}
    : url.endsWith('/recordings') ? [{recording_id:'r',status:'STARTED'}]
    : url.includes('/diagnostics') ? diagnostic
    : url.endsWith('/content') ? {} : {tasks:[task]};
   return {ok:url!='/auth/me', status:401, text:async()=>JSON.stringify(json)};
  };
- const ctx = vm.createContext({document,localStorage,fetch,requests});
+ const ctx = vm.createContext({document,localStorage,fetch,requests,crypto});
  vm.runInContext(fs.readFileSync(path.join(__dirname,'app.js'),'utf8'),ctx);
  await new Promise(resolve=>setImmediate(resolve));
  vm.runInContext("sid='s';token='test';play=async(...args)=>requests.push([...args])",ctx);
@@ -67,6 +68,25 @@ test('服务端动作控制必要播放恢复、主动重播、上传与提交',
  diagnostic.authorization={asr:true};
  await show('REDO_ATTEMPT');
  assert.equal(el('runPaid').disabled,false);
+ task.task_type='dialogue';
+ task.dialogue={turn_id:'one',operation:{media_id:'failed'}};
+ await show('RETRY_PLAYBACK');
+ await el('retry').click();
+ assert.equal(requests.at(-1).join(','),'TECHNICAL_RETRY,failed');
+ const first=vm.runInContext("pending.set(pendingKey(),{id:'r',blob:{}}); remember('recording')",ctx);
+ task.dialogue={turn_id:'two',operation:{step:'PROCESSING_ASR',stopped:false}};
+ await show('REDO_ATTEMPT');
+ assert.equal(vm.runInContext('blob',ctx),null);
+ assert.notEqual(vm.runInContext("remember('recording')",ctx),first);
+ assert.equal(el('advance').disabled,false);
+ assert.equal(el('submit').disabled,true);
+ task.dialogue.operation=null;
+ await show('FINISH_DIALOGUE');
+ assert.equal(el('advance').disabled,true);
+ assert.equal(el('submit').disabled,false);
+ await el('submit').click();
+ assert.match(requests.at(-1)[0],/submissions\/dialogue$/);
+ assert.deepEqual(Object.keys(requests.at(-1)[1]).sort(),['attempt_id','finish_request_id']);
 });
 
 test('自然结束、暂停、播放错误只回执一次，丢失的成功回执按原身份恢复',async()=>{

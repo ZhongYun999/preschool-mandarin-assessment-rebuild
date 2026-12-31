@@ -3,6 +3,7 @@
 import importlib.util
 import io
 import ipaddress
+import json
 import math
 import os
 import socket
@@ -12,12 +13,15 @@ import wave
 from dataclasses import asdict
 from datetime import timedelta
 from pathlib import Path
+from time import perf_counter
+from typing import Annotated
 from uuid import UUID, uuid4
 
 from dotenv import load_dotenv
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import create_engine, event, func, select, text, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, with_loader_criteria
 
@@ -56,6 +60,7 @@ from app.evaluation.worker import (
 from app.media.audio_inspection import AudioError, AudioTools
 from app.media.audio_normalization import AudioSpec
 from app.media.audio_normalization import prepare_audio as normalize
+from app.media.dashscope_tts import TTSError
 from app.media.fixed_audio import AudioData, AudioStore, prepare_audio
 from app.media.recording import Recording
 from app.media.recording_store import RecordingStore
@@ -64,6 +69,9 @@ from app.papers.publication import publish, select_plugin
 from app.scoring.registry import QWEN_ASR_CONTRACT, EvaluationContract, Registry
 from app.sessions.assessment_session import AssessmentSession, SessionTask, create_session
 from app.sessions.submission import EvaluationIntent, Submission
+from app.task_types.dialogue_models import DialogueOperation, DialogueTurn
+from app.task_types.dialogue_providers import build_worker
+from app.task_types.dialogue_worker import DialogueWorker, claim
 from app.taskbank.models import RevisionContent, TaskBank, TaskRevision, append_revision
 
 HERE = Path(__file__).resolve().parent
@@ -91,7 +99,7 @@ class TestPlugin:
     selectable = True
 
     def __init__(self):
-        self.evaluation_requirements = {"qa": [ASR, LLM]}
+        self.evaluation_requirements = {"qa": [ASR, LLM], "dialogue": []}
 
     def score_task(self, *args):
         raise RuntimeError("Local workbench does not score")
@@ -167,6 +175,25 @@ class Tone:
                 )
             )
         return AudioData(output.getvalue(), "audio/wav")
+
+
+TONE_CONFIG = {
+    "provider": "local-mock",
+    "model": "tone",
+    "voice": "tone",
+    "version": "1",
+    "speed": 1,
+}
+
+
+class MockDialogue(Tone):
+    def recognize(self, recording):
+        return AdapterResult(
+            {"status": "TEXT", "text": "模拟回答"}, provider="offline", model="fixture"
+        )
+
+    def generate(self, context):
+        return '{"next_question":"后来发生了什么？"}'
 
 
 class MockASR:
@@ -403,6 +430,64 @@ def create_app(
             "plugin_version": paper.scoring_plugin_version,
         }
 
+    def real_dialogue():
+        if not paid_enabled:
+            raise HTTPException(403, "Paid tests disabled")
+        try:
+            return build_worker(
+                engine,
+                region=os.environ["VNEXT_QA_ASR_REGION"],
+                workspace=os.environ["VNEXT_QA_ASR_WORKSPACE"],
+                tts_config=json.loads(os.environ["VNEXT_QA_TTS_CONFIG"]),
+                recordings=store,
+                audio=fixed,
+            )
+        except (KeyError, ValueError, OSError, TTSError, AudioError):
+            raise HTTPException(409, "Check Dialogue provider configuration") from None
+
+    @app.post("/dev/qa/sessions/{sid}/dialogue/run", dependencies=[Depends(require_admin)])
+    def advance(
+        sid: UUID,
+        task_id: UUID,
+        attempt_id: Annotated[UUID, Body()],
+        turn_id: Annotated[UUID, Body()],
+    ):
+        with Session(engine) as db:
+            session = owner(db, sid)
+            task = selected_task(db, sid, task_id)
+            entry = db.get(PaperEntry, task.paper_entry_id)
+            if (
+                task.current_attempt_id != attempt_id
+                or db.get(TaskRevision, entry.task_revision_id).task_type != "dialogue"
+            ):
+                raise HTTPException(409, "Not the selected Dialogue attempt")
+            paid = session.create_request_id.startswith("dialogue-real:")
+            op = db.get(DialogueOperation, attempt_id)
+            if not op or op.turn_id != turn_id:
+                return {"steps": []}
+        if paid:
+            worker = real_dialogue()
+        else:
+            mock = MockDialogue()
+            worker = DialogueWorker(
+                engine, store, fixed, mock, mock, mock, HERE / "dialogue_mock.txt", TONE_CONFIG
+            )
+        steps = []
+        while work := claim(engine, attempt_id):
+            start = perf_counter()
+            applied = worker.execute(work)
+            steps.append(
+                {
+                    "step": work.operation.step,
+                    "generation": work.operation.generation,
+                    "turn_id": work.operation.turn_id,
+                    "ms": round(1000 * (perf_counter() - start)),
+                }
+            )
+            if not applied:
+                break
+        return {"steps": steps}
+
     @app.get("/dev/qa")
     def page():
         return FileResponse(HERE / "index.html")
@@ -430,11 +515,39 @@ def create_app(
         body: dict | None = optional_body,
     ):
         body = body or {}
-        if set(body) - {"task_type", "prompt_text", "reference_answer", "group", "grade"}:
-            raise HTTPException(422, "Invalid test task")
         task_type = body.get("task_type", "qa")
-        if task_type not in ("qa", "repetition") or mode not in ("mock", "qwen", "ise"):
-            raise HTTPException(422, "Unknown test mode")
+        dialogue = task_type == "dialogue"
+        worker = None
+        bank_id = uuid4()
+        creation = str(uuid4())
+        if dialogue:
+            if count != 1 or mode not in ("mock", "dialogue-real"):
+                raise HTTPException(422, "Choose one Dialogue task")
+            if (
+                type(body.get("target_rounds")) is not int
+                or body["target_rounds"] < 1
+                or not body.get("prompt_text")
+                or any(
+                    not isinstance(body.get(k, ""), str)
+                    for k in ("guide_text", "ai_followup_scope")
+                )
+            ):
+                raise HTTPException(422, "Check E, F, G and followup scope")
+            if mode == "dialogue-real":
+                if body.get("confirm_paid") is not True or body.get("authorized_audio") is not True:
+                    raise HTTPException(403, "Confirm audio and session charges first")
+                try:
+                    bank_id = UUID(str(body.get("request_id")))
+                except ValueError:
+                    raise HTTPException(422, "Missing creation identity") from None
+                creation = f"dialogue-real:{bank_id}"
+                worker = real_dialogue()
+        elif (
+            task_type not in ("qa", "repetition")
+            or mode not in ("mock", "qwen", "ise")
+            or set(body) - {"task_type", "prompt_text", "reference_answer", "group", "grade"}
+        ):
+            raise HTTPException(422, "Invalid test task")
         if (mode == "qwen" and task_type != "qa") or (mode == "ise" and task_type != "repetition"):
             raise HTTPException(422, "Mode does not match task type")
         prompt = body.get("prompt_text", "请跟读这句话。" if task_type == "repetition" else None)
@@ -510,15 +623,31 @@ def create_app(
             plugin_id, plugin_version = CandidatePlugin.plugin_id, str(uuid4())
             registry = candidate_registry(plugin_version, requirements, task_type)
         with Session(engine) as db, db.begin():
-            bank = TaskBank(bank_id=uuid4(), name="本地 QA 测试题库")
-            db.add(bank)
-            db.flush()
-            paper = create_draft(db, bank_id=bank.bank_id, name="本地 QA 测试卷")
+            # Reserve the dedicated bank before fixed TTS, including concurrent retransmissions.
+            if not db.scalar(
+                insert(TaskBank)
+                .values(bank_id=bank_id, name="本地 QA 测试题库")
+                .on_conflict_do_nothing()
+                .returning(TaskBank.bank_id)
+            ):
+                existing = db.scalar(
+                    select(AssessmentSession.session_id).where(
+                        AssessmentSession.scope == SCOPE,
+                        AssessmentSession.create_request_id == creation,
+                    )
+                )
+                if existing:
+                    return {"session_id": str(existing)}
+                raise HTTPException(
+                    409,
+                    "Creation pending or interrupted. Check possible charges before creating another session.",
+                )
+            paper = create_draft(db, bank_id=bank_id, name="本地 QA 测试卷")
             pid = paper.paper_id
             for index in range(count):
                 task = append_revision(
                     db,
-                    bank_id=bank.bank_id,
+                    bank_id=bank_id,
                     task_code=f"{task_type}-{index + 1}",
                     display_order=index + 1,
                     content=RevisionContent(
@@ -526,11 +655,15 @@ def create_app(
                         task_type=task_type,
                         prompt_text=prompt
                         or ("小猫在做什么？" if index == 0 else "小狗在做什么？"),
-                        material_description=(
-                            "一只小猫趴在垫子上。" if index == 0 else "一只小狗正在跑。"
-                        ),
-                        reference_answer=reference
-                        or ("小猫在休息。" if index == 0 else "小狗在跑。"),
+                        guide_text=body.get("guide_text") or None,
+                        ai_followup_scope=body.get("ai_followup_scope") or None,
+                        target_rounds=body.get("target_rounds"),
+                        material_description=None
+                        if dialogue
+                        else ("一只小猫趴在垫子上。" if index == 0 else "一只小狗正在跑。"),
+                        reference_answer=None
+                        if dialogue
+                        else reference or ("小猫在休息。" if index == 0 else "小狗在跑。"),
                         scoring_instruction="语义相近的合理回答均可接受。",
                     ),
                     images={},
@@ -555,27 +688,31 @@ def create_app(
                 paper_id=pid,
                 expected_version=count + 1,
                 registry=registry,
-                audio_config={
-                    "provider": "local-mock",
-                    "model": "tone",
-                    "voice": "tone",
-                    "version": "1",
-                    "speed": 1,
+                audio_config=worker.tts_config if worker else TONE_CONFIG,
+            )
+        start = perf_counter()
+        statuses = prepare_audio(engine, pid, fixed, worker.tts.adapter if worker else Tone())
+        elapsed = round(1000 * (perf_counter() - start))
+        if worker and set(statuses.values()) != {"ready"}:
+            raise HTTPException(
+                409,
+                {
+                    "fixed_audio": statuses,
+                    "message": "Check charges before authorizing a new session",
                 },
             )
-        prepare_audio(engine, pid, fixed, Tone())
         with Session(engine) as db, db.begin():
             session = create_session(
                 db,
                 paper_id=pid,
                 scope=SCOPE,
-                create_request_id=str(uuid4()),
+                create_request_id=creation,
                 review_policy={"version": "v1", "default_ratio": 0},
                 store=fixed,
                 registry=registry,
             )
             sid = session.session_id
-        return {"session_id": str(sid)}
+        return {"session_id": str(sid), **({"fixed_ms": elapsed} if dialogue else {})}
 
     @app.post("/dev/qa/sessions/{sid}/token", dependencies=[Depends(require_admin)])
     def token(sid: UUID):
@@ -613,6 +750,53 @@ def create_app(
             sub = db.scalar(
                 select(Submission).where(Submission.attempt_id == task.current_attempt_id)
             )
+            if revision.task_type == "dialogue":
+                aid = task.current_attempt_id
+                op = db.get(DialogueOperation, aid) if aid else None
+                turns = db.scalars(
+                    select(DialogueTurn)
+                    .where(DialogueTurn.attempt_id == aid)
+                    .order_by(DialogueTurn.position)
+                )
+                submission = None
+                if sub:
+                    inputs = {
+                        **sub.inputs,
+                        "turns": [
+                            {k: v for k, v in t.items() if k != "storage_ref"}
+                            for t in sub.inputs["turns"]
+                        ],
+                    }
+                    submission = {
+                        "submission_id": sub.submission_id,
+                        "status": "ACCEPTED",
+                        "inputs": inputs,
+                    }
+                return {
+                    "mode": "dialogue-real"
+                    if session_owner.create_request_id.startswith("dialogue-real:")
+                    else "dialogue-mock",
+                    "paid_enabled": paid_enabled,
+                    "jobs": [],
+                    "submission": submission,
+                    "frozen_task": {
+                        **frozen_task,
+                        "guide": revision.guide_text,
+                        "scope": revision.ai_followup_scope,
+                        "target_rounds": revision.target_rounds,
+                    },
+                    "error": op.error if op else None,
+                    "history": [
+                        {
+                            "position": t.position,
+                            "question": t.question or revision.prompt_text,
+                            "semantic": t.semantic,
+                            "transcript": t.transcript,
+                            "reason": t.reason,
+                        }
+                        for t in turns
+                    ],
+                }
             if not sub:
                 return {
                     "frozen_task": frozen_task,
@@ -711,6 +895,8 @@ def create_app(
             )
             if not sub:
                 raise HTTPException(409, "No current submission")
+            if sub.inputs.get("schema") == "dialogue-input-v1":
+                raise HTTPException(409, "Dialogue evaluation not supported")
             submission_id = sub.submission_id
             schedule_selected(db, submission_id)
         adapters = {
