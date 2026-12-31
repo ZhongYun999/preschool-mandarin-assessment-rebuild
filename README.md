@@ -184,3 +184,7 @@ ASR 适配器可用 `recording_input()` 取得所属录音身份、摘要、存�
 当前 Qwen3-ASR 与 Qwen 文本模型均未执行真实在线冒烟测试；测试替身不能证明模型评分质量。只有明确授权一次可能收费的调用并配置合法密钥后，才可执行 `python -m app.evaluation.qa_text_smoke --region cn-beijing --workspace <WORKSPACE_ID> --confirm-paid-call`。该命令只使用人工虚构的题目和回答，不进入普通 pytest 或 CI，不输出 Prompt 或完整回答。正式档位、无可信文本的评价规则和生产评分插件仍待业务确认。
 
 参考：[Qwen Chat API](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions)、[结构化输出](https://help.aliyun.com/zh/model-studio/qwen-structured-output)、[地域](https://help.aliyun.com/zh/model-studio/regions)。
+
+## 本地语音评价测试工作台
+
+问答和跟读的离线测试、候选评价授权、启动命令与旧库迁移说明见[本地 QA 测试工作台](docs/testing/UI_02_WORKBENCH.md)。工作台独立运行，默认关闭收费调用。
