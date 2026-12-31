@@ -1,5 +1,6 @@
 """正式测评 HTTP 和真实 PostgreSQL 上的离线 Worker 集成测试。"""
 
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier, Event
@@ -36,8 +37,11 @@ class Offline:
         if step in self.failures:
             raise self.failures[step]
 
-    def recognize(self, data, media_type):
-        assert data == wav() and media_type == "audio/wav"
+    def recognize(self, recording):
+        assert (
+            recording["sha256"] == hashlib.sha256(wav()).hexdigest()
+            and recording["media_type"] == "audio/wav"
+        )
         self.call(Step.ASR)
         return AdapterResult(self.payload, provider="offline", model="test")
 

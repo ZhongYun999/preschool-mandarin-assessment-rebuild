@@ -29,7 +29,7 @@ from app.task_types.dialogue_store import DialogueStore, Resource
 
 
 class Recognizer(Protocol):
-    def recognize(self, data: bytes, media_type: str) -> AdapterResult: ...
+    def recognize(self, recording: dict) -> AdapterResult: ...
 
 
 class Followup(Protocol):
@@ -192,7 +192,7 @@ def _recognition(result, recording_id, sha256):
     encoded.encode("utf-8")
     if "\\u0000" in encoded:
         raise ValueError("Invalid evidence")
-    return recording_id, recognition, evidence
+    return UUID(recording_id), recognition, evidence
 
 
 def _audio(data, store):
@@ -250,10 +250,16 @@ class DialogueWorker:
             ):
                 raise ValueError("Wrong recording")
             ref, media_type = row.storage_ref, row.media_type
-        data = self.recordings.read(ref, answer.audio.sha256)
-        if len(data) != answer.audio.byte_length:
+        digest = answer.audio.sha256
+        self.recordings.verify(ref, digest)
+        if self.recordings.path(ref, digest).stat().st_size != answer.audio.byte_length:
             raise ValueError("Wrong audio length")
-        return data, media_type, answer.recording_id, answer.audio.sha256
+        return {
+            "recording_id": str(answer.recording_id),
+            "storage_ref": ref,
+            "sha256": digest,
+            "media_type": media_type,
+        }
 
     def execute(self, work):
         try:
@@ -265,7 +271,7 @@ class DialogueWorker:
         step = work.operation.step
         try:
             if step == Step.ASR:
-                output = self.asr.recognize(inputs[0], inputs[1])
+                output = self.asr.recognize(inputs)
             elif step == Step.ADVANCE:
                 output = self.llm.generate(inputs)
             else:
@@ -277,7 +283,7 @@ class DialogueWorker:
             return _finish(self.engine, work, sent=True, error=UNKNOWN)
         try:
             if step == Step.ASR:
-                output = _recognition(output, inputs[2], inputs[3])
+                output = _recognition(output, inputs["recording_id"], inputs["sha256"])
             elif step == Step.TTS:
                 output = _audio(output, self.audio)
         except (AudioError, OSError, TypeError, ValueError, RecursionError):
@@ -302,7 +308,7 @@ class _Offline:
 
     directory: Path
 
-    def recognize(self, data, media_type):
+    def recognize(self, recording):
         payload = json.loads((self.directory / "asr.json").read_text(encoding="utf-8"))
         return AdapterResult(payload, provider="offline", model="fixture")
 
