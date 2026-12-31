@@ -34,6 +34,24 @@ class Resource:
     media_type: str
 
 
+def confirmed_recognition(evidence_id, payload):
+    """Use the same per-response confirmation on receipt and when sealing."""
+    if not isinstance(payload, dict):
+        raise TypeError("Missing recognition payload")
+    text = payload.get("text")
+    if payload.get("status") == "TEXT":
+        return Recognition(evidence_id, "TRANSCRIBED", text)
+    elif (
+        payload.get("status") == "NO_TEXT"
+        and "text" in payload
+        and isinstance(payload.get("reason"), str)
+        and payload.get("confirmed_no_speech") is True
+    ):
+        return Recognition(evidence_id, "NO_RECOGNIZED_SPEECH", text, payload.get("reason"))
+    else:
+        raise ValueError("Unconfirmed ASR response")
+
+
 def _restore_turn(row, audio, prompt, plays, saved, op):
     first = row.position == 1
     if first and audio:

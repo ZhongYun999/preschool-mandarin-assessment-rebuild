@@ -6,6 +6,7 @@ from app.media.recording import Recording
 from app.sessions.submission import Playback
 from app.task_types.dialogue import UNKNOWN, Step
 from app.task_types.dialogue_store import DialogueStore, Resource
+from app.task_types.dialogue_submission import verified_answers
 
 
 def processing_retries():
@@ -154,7 +155,7 @@ def _checkpoint(turn):
     return "P" if turn.initial else "Q"
 
 
-def project(repo, task, attempt, session_status, store):
+def project(repo, task, attempt, session_status, store, recording_store, submission_id):
     try:
         handler = repo.read(task, attempt, session_status)
     except ValueError:
@@ -198,6 +199,13 @@ def project(repo, task, attempt, session_status, store):
             actions.append("RETRY_PLAYBACK")
     if handler.pending_result and op.step in (Step.GUIDE, Step.PLAY, Step.REPLAY):
         actions.append("FINISH_PLAYBACK")
+    if "finish" in available:
+        try:
+            verified_answers(repo.db, state, recording_store)
+        except ValueError as exc:
+            error = str(exc)
+        else:
+            actions.append("FINISH_DIALOGUE")
     if "restart" in available:
         actions.append("REDO_ATTEMPT")
     return actions, {
@@ -207,7 +215,9 @@ def project(repo, task, attempt, session_status, store):
         "target_rounds": state.prompt.target_rounds,
         "completed_rounds": state.completed_rounds,
         "previous_turn_id": turn.advance.previous_turn_id if turn.advance else None,
-        "phase": state.phase,
+        "phase": "SEALED" if attempt.status == "SEALED" else state.phase,
+        "submission_id": submission_id,
+        "submission_status": "ACCEPTED" if submission_id else None,
         "checkpoint": _checkpoint(turn),
         "question": turn.question,
         "source": turn.source,
