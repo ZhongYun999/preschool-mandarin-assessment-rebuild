@@ -11,7 +11,7 @@ from alembic.config import Config
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
-from test_dialogue_http import GUIDE, QUESTION
+from test_dialogue_http import GUIDE, QUESTION, Api
 from test_publication import TEST_AUDIO_CONFIG
 from test_qa_http import wav
 
@@ -25,8 +25,6 @@ pytest_plugins = ("test_dialogue_http",)
 
 
 class Offline:
-    confirmed_no_speech = True
-
     def __init__(self):
         self.calls = []
         self.contexts = []
@@ -131,6 +129,7 @@ def test_guide_silence_and_evidence(guided, tmp_path):
         "status": "NO_TEXT",
         "text": None,
         "reason": "no_speech",
+        "confirmed_no_speech": True,
         "request_id": "trace",
     }
     r = upload(a)
@@ -317,7 +316,6 @@ def test_corrupt_input_and_unconfirmed_silence(api, tmp_path):
     assert a.state()["dialogue"]["checkpoint"] == "A"
     path.write_bytes(wav())
     retry(a)
-    w.asr.confirmed_no_speech = False
     w.asr.payload = {"status": "NO_TEXT", "text": None, "reason": "timeout"}
     assert w.run_once()
     assert a.state()["dialogue"]["checkpoint"] == "A"
@@ -358,3 +356,73 @@ def test_offline_entrypoint(api, tmp_path, monkeypatch):
     main()
     state = a.state()["dialogue"]
     assert state["phase"] == "QUESTION_READY" and state["question"] == "again?"
+
+
+@pytest.mark.parametrize("api", [1], indirect=True)
+@pytest.mark.parametrize("sent", [False, True])
+def test_unrestorable_candidate(api, tmp_path, monkeypatch, sent):
+    monkeypatch.setenv("DIALOGUE_AUTOMATIC_RETRIES", "2")
+    bad, good = sorted([api, Api(api.db, api.client, api.flow)], key=lambda a: a.aid)
+    upload(bad)
+    upload(good)
+    w = worker(good, tmp_path)
+    if sent:
+        work = claim(api.db, UUID(bad.aid))
+        assert _dispatch(api.db, work)
+        expire(bad)
+    with Session(api.db) as db, db.begin():
+        db.get(DialogueOperation, UUID(bad.aid)).step = Step.TTS
+    assert bad.state()["dialogue"]["error"] == "DIALOGUE_FACTS_UNAVAILABLE"
+    assert w.run_once()
+    assert good.state()["dialogue"]["phase"] == "READY_TO_FINISH"
+    assert not w.run_once()
+    assert not w.run_once(UUID(bad.aid))
+    assert w.asr.calls == [Step.ASR]
+    with Session(api.db) as db:
+        op = db.get(DialogueOperation, UUID(bad.aid))
+        assert op.step == Step.TTS and op.retries_left == 2 and op.error is None
+        assert op.claim_token == (work.token if sent else None)
+        assert (op.dispatched_at is not None) == sent
+        assert db.get(DialogueTurn, UUID(bad.turn)).evidence_id is None
+    assert bad.redo()["attempt_id"] != bad.aid
+
+
+def test_per_response_confirmation(api, tmp_path):
+    w = worker(api, tmp_path)
+    upload(api)
+    w.asr.payload = {
+        "status": "NO_TEXT",
+        "text": "",
+        "confirmed_no_speech": True,
+        "reason": "silence",
+    }
+    drain(w)
+    with Session(api.db) as db:
+        first = db.get(DialogueTurn, UUID(api.turn))
+        assert first.transcript == "" and first.asr_evidence["result"]["payload"] == w.asr.payload
+    upload(api)
+    w.asr.payload = {"status": "NO_TEXT", "text": "", "reason": "unverified"}
+    assert w.run_once()
+    assert api.state()["dialogue"]["checkpoint"] == "A"
+    retry(api)
+    w.asr.failures[Step.ASR] = KnownFailure("NETWORK")
+    assert w.run_once()
+    assert api.state()["dialogue"]["checkpoint"] == "A"
+    retry(api)
+    w.asr.failures.clear()
+    w.asr.payload = {"status": "TEXT", "text": "answer"}
+    assert w.run_once()
+    assert api.state()["dialogue"]["phase"] == "READY_TO_FINISH"
+    with Session(api.db) as db:
+        assert db.get(DialogueTurn, UUID(api.turn)).transcript == "answer"
+
+
+def test_database_failure_propagates(api, monkeypatch):
+    upload(api)
+
+    def failed_load(self):
+        raise DBAPIError(None, None, RuntimeError("database unavailable"))
+
+    monkeypatch.setattr("app.task_types.dialogue_store.DialogueStore.load", failed_load)
+    with pytest.raises(DBAPIError, match="database unavailable"):
+        claim(api.db)

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import logging
 import os
 from dataclasses import asdict, dataclass
 from datetime import timedelta
@@ -28,8 +29,6 @@ from app.task_types.dialogue_store import DialogueStore, Resource
 
 
 class Recognizer(Protocol):
-    confirmed_no_speech: bool
-
     def recognize(self, data: bytes, media_type: str) -> AdapterResult: ...
 
 
@@ -83,14 +82,28 @@ def claim(engine, attempt_id=None, *, lease=timedelta(minutes=5)):
     )
     if attempt_id is not None:
         query = query.where(Attempt.attempt_id == attempt_id)
+    after = None
     while True:
         with Session(engine) as db, db.begin():
-            candidate = db.execute(query).first()
+            # 本次扫描只向后推进，不写入故障历史，也不重复锁定同一候选。
+            scan = query if after is None else query.where(Attempt.attempt_id > after)
+            candidate = db.execute(scan).first()
             if not candidate:
                 return None
             sid, tid, aid = candidate
+            after = aid
             repo = _repo(db, sid, tid, aid)
-            handler = repo.load()
+            try:
+                handler = repo.load()
+            except ValueError:
+                # 发现候选后可能已发生重做，只有仍有效的异常作答才报告。
+                if (
+                    db.get(SessionTask, tid).current_attempt_id == aid
+                    and db.get(Attempt, aid).status == "OPEN"
+                    and db.get(AssessmentSession, sid).status == "IN_PROGRESS"
+                ):
+                    logging.getLogger(__name__).warning("对话题事实无法恢复，跳过 Attempt %s", aid)
+                continue
             row = db.get(op, aid, with_for_update=True)
             now = db.scalar(select(func.clock_timestamp()))
             token = handler.pending_result
@@ -158,7 +171,7 @@ def _finish(engine, work, *, sent, result=None, error=None):
         return True
 
 
-def _recognition(adapter, result, recording_id, sha256):
+def _recognition(result, recording_id, sha256):
     if not isinstance(result, AdapterResult) or not isinstance(result.payload, dict):
         raise TypeError("Invalid ASR response")
     payload = result.payload
@@ -169,7 +182,7 @@ def _recognition(adapter, result, recording_id, sha256):
         payload.get("status") == "NO_TEXT"
         and "text" in payload
         and isinstance(payload.get("reason"), str)
-        and getattr(adapter, "confirmed_no_speech", False) is True
+        and payload.get("confirmed_no_speech") is True
     ):
         recognition = Recognition(uuid4(), "NO_RECOGNIZED_SPEECH", text, payload.get("reason"))
     else:
@@ -264,7 +277,7 @@ class DialogueWorker:
             return _finish(self.engine, work, sent=True, error=UNKNOWN)
         try:
             if step == Step.ASR:
-                output = _recognition(self.asr, output, inputs[2], inputs[3])
+                output = _recognition(output, inputs[2], inputs[3])
             elif step == Step.TTS:
                 output = _audio(output, self.audio)
         except (AudioError, OSError, TypeError, ValueError, RecursionError):
@@ -288,7 +301,6 @@ class _Offline:
     """仅供显式离线消费，不在 HTTP 或生产配置中注册。"""
 
     directory: Path
-    confirmed_no_speech = True
 
     def recognize(self, data, media_type):
         payload = json.loads((self.directory / "asr.json").read_text(encoding="utf-8"))
