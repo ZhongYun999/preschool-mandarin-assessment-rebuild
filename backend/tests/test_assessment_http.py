@@ -588,7 +588,16 @@ def test_dialogue_has_only_implemented_assessment_actions(db, bank, client, tmp_
     aid = client.post(url + "/attempt", headers=headers).json()["attempt_id"]
     state = client.get(root, headers=headers).json()["tasks"][1]
     assert state["allowed_actions"] == ["START_INITIAL_PROMPT", "REDO_ATTEMPT"]
-    assert client.post(url + "/submissions/dialogue", headers=headers, json={}).status_code == 404
+    assert client.post(url + "/submissions/dialogue", headers=headers, json={}).status_code == 422
+    assert (
+        client.post(
+            url + "/submissions/dialogue",
+            headers=headers,
+            json={"attempt_id": aid, "finish_request_id": "early"},
+        ).status_code
+        == 409
+    )
+    assert not client.get(root, headers=headers).json()["tasks"][1]["submission_exists"]
     assert (
         client.post(
             url + "/submissions/instruction",

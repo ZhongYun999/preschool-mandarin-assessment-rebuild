@@ -120,7 +120,7 @@ def test_rounds(api, tmp_path):
             w.prompt_file.write_text(str(i + 1))
     assert w.asr.calls == [Step.ASR, Step.ADVANCE, Step.TTS] * (a.flow.target - 1) + [Step.ASR]
     assert state["dialogue"]["phase"] == "READY_TO_FINISH"
-    assert state["allowed_actions"] == ["REDO_ATTEMPT"]
+    assert state["allowed_actions"] == ["FINISH_DIALOGUE", "REDO_ATTEMPT"]
     assert not state["submission_exists"]
     if a.flow.target == 3:
         assert [item["question"] for item in w.asr.contexts[-1]["history"]] == [QUESTION, "again?"]

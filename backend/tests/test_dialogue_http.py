@@ -176,8 +176,9 @@ def test_http_rounds(api, monkeypatch):
     assert state["dialogue"]["phase"] == "READY_TO_FINISH"
     assert len(state["saved_recording_ids"]) == a.flow.target
     assert state["dialogue"]["accepted_recording_id"] == r["recording_id"]
-    # Submission is not registered yet. Exercise the sealed projection using a
-    # detached lifecycle input, leaving the authoritative Attempt untouched.
+    # Direct Store injection above lacks Worker evidence. Never offer submission.
+    assert state["dialogue"]["error"] == "DIALOGUE_EVIDENCE_UNAVAILABLE"
+    # Exercise the sealed projection without mutating the authoritative attempt.
     with Session(a.db) as s, s.begin():
         s.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
         task = s.get(SessionTask, a.tid)
@@ -185,7 +186,9 @@ def test_http_rounds(api, monkeypatch):
         s.expunge(attempt)
         attempt.status = "SEALED"
         for status, expected in (("IN_PROGRESS", ["REDO_ATTEMPT"]), ("INPUT_CLOSED", [])):
-            actions, d = project(a.repo(s), task, attempt, status, a.flow.audio)
+            actions, d = project(
+                a.repo(s), task, attempt, status, a.flow.audio, a.flow.upload[-1], None
+            )
             assert actions == expected
             assert d["completed_rounds"] == a.flow.target
 

@@ -22,10 +22,10 @@ from app.media.recording import Recording
 from app.media.recording_store import RecordingStore
 from app.sessions.assessment_session import AssessmentSession, Attempt, SessionTask
 from app.sessions.submission import _locked
-from app.task_types.dialogue import UNKNOWN, Execution, Recognition, Step
+from app.task_types.dialogue import UNKNOWN, Execution, Step
 from app.task_types.dialogue_assessment import processing_retries
 from app.task_types.dialogue_models import DialogueOperation
-from app.task_types.dialogue_store import DialogueStore, Resource
+from app.task_types.dialogue_store import DialogueStore, Resource, confirmed_recognition
 
 
 class Recognizer(Protocol):
@@ -172,21 +172,10 @@ def _finish(engine, work, *, sent, result=None, error=None):
 
 
 def _recognition(result, recording_id, sha256):
-    if not isinstance(result, AdapterResult) or not isinstance(result.payload, dict):
+    if not isinstance(result, AdapterResult):
         raise TypeError("Invalid ASR response")
     payload = result.payload
-    text = payload.get("text")
-    if payload.get("status") == "TEXT":
-        recognition = Recognition(uuid4(), "TRANSCRIBED", text)
-    elif (
-        payload.get("status") == "NO_TEXT"
-        and "text" in payload
-        and isinstance(payload.get("reason"), str)
-        and payload.get("confirmed_no_speech") is True
-    ):
-        recognition = Recognition(uuid4(), "NO_RECOGNIZED_SPEECH", text, payload.get("reason"))
-    else:
-        raise ValueError("Unconfirmed ASR response")
+    recognition = confirmed_recognition(uuid4(), payload)
     evidence = {"recording_id": str(recording_id), "sha256": sha256, "result": asdict(result)}
     encoded = json.dumps(evidence, allow_nan=False, ensure_ascii=False)
     encoded.encode("utf-8")
