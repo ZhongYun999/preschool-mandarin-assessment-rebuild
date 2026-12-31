@@ -1,19 +1,29 @@
 """Assessment commands on locked Dialogue facts and a read-only child-facing projection."""
 
+import os
+
 from app.media.recording import Recording
 from app.sessions.submission import Playback
-from app.task_types.dialogue import Step
+from app.task_types.dialogue import UNKNOWN, Step
 from app.task_types.dialogue_store import DialogueStore, Resource
 
 
-def repository(db, session_id, session_task_id, attempt_id):
-    # The HTTP caller never schedules background attempts. Persisted budgets survive reads.
+def processing_retries():
+    value = int(os.environ.get("DIALOGUE_AUTOMATIC_RETRIES", "0"))
+    if value < 0:
+        raise ValueError("Invalid Dialogue retry budget")
+    return value
+
+
+def repository(db, session_id, session_task_id, attempt_id, *, processing_step=None):
     return DialogueStore(
         db,
         session_id=session_id,
         session_task_id=session_task_id,
         attempt_id=attempt_id,
-        automatic_retries=0,
+        automatic_retries=processing_retries()
+        if processing_step in (Step.ASR, Step.ADVANCE, Step.TTS)
+        else 0,
     )
 
 
@@ -112,7 +122,7 @@ def save(
     audio_info,
     expected_operation,
 ):
-    repo = repository(db, session_id, session_task_id, attempt_id)
+    repo = repository(db, session_id, session_task_id, attempt_id, processing_step=Step.ASR)
     return repo.upload(
         recording_id,
         expected_operation,
@@ -122,7 +132,7 @@ def save(
     )
 
 
-def retry_processing(repo, turn_id, step, generation, media_id):
+def retry_processing(repo, turn_id, step, generation, media_id, accept_unknown=False):
     handler = repo.load()
     op = handler.state.operation
     if (
@@ -135,7 +145,7 @@ def retry_processing(repo, turn_id, step, generation, media_id):
         return op
     if op.generation != generation:
         raise ValueError("Stale recovery")
-    return repo.retry(op).operation
+    return repo.retry(op, accept_unknown=accept_unknown).operation
 
 
 def _checkpoint(turn):
@@ -160,6 +170,8 @@ def project(repo, task, attempt, session_status, store):
     available = handler.allowed_actions
     actions = []
     error = "STEP_FAILED" if op and op.stopped else None
+    if op and op.error == UNKNOWN:
+        error = UNKNOWN
     audio_id = state.delivery_audio_id
     if audio_id and not turn.answer and attempt.status == "OPEN":
         try:

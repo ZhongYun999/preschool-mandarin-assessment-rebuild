@@ -107,7 +107,7 @@ def test_downgrade_preserves_process_asr_diagnostics(db, client, flow):
             command.downgrade(config, "0028_evaluation_diagnostics")
         connection.rollback()
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0031_dialogue_guide"
+            "0032_dialogue_worker"
         )
 
 

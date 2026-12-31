@@ -1,15 +1,18 @@
 """Durable Dialogue facts. Answer acceptance is the SAVED recording itself."""
 
+from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
+    DateTime,
     ForeignKey,
     ForeignKeyConstraint,
     Text,
     UniqueConstraint,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -18,6 +21,10 @@ from app.database import Base
 class DialogueTurn(Base):
     __tablename__ = "dialogue_turns"
     __table_args__ = (
+        CheckConstraint(
+            "asr_evidence IS NULL OR (evidence_id IS NOT NULL AND jsonb_typeof(asr_evidence)='object')",
+            name="ck_dialogue_evidence",
+        ),
         UniqueConstraint("attempt_id", "position", name="uq_dialogue_position"),
         UniqueConstraint("attempt_id", "turn_id", name="uq_dialogue_owner"),
         UniqueConstraint("previous_id", name="uq_dialogue_successor"),
@@ -46,6 +53,7 @@ class DialogueTurn(Base):
     generation: Mapped[int | None] = mapped_column(BigInteger)
     question: Mapped[str | None] = mapped_column(Text)
     evidence_id: Mapped[UUID | None]
+    asr_evidence: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), deferred=True)
     semantic: Mapped[str | None] = mapped_column(Text)
     transcript: Mapped[str | None] = mapped_column(Text)
     reason: Mapped[str | None] = mapped_column(Text)
@@ -77,6 +85,12 @@ class DialogueOperation(Base):
             name="fk_dialogue_operation_owner",
         ),
         CheckConstraint(
+            """(claim_token IS NULL AND lease_until IS NULL AND dispatched_at IS NULL)
+            OR (claim_token IS NOT NULL AND lease_until IS NOT NULL AND error IS NULL
+                AND step IN ('PROCESSING_ASR','GENERATING_QUESTION','PREPARING_AUDIO'))""",
+            name="ck_dialogue_claim",
+        ),
+        CheckConstraint(
             "generation>=0 AND retries_left>=0 AND (error IS NULL OR retries_left=0)",
             name="ck_dialogue_retry",
         ),
@@ -88,3 +102,6 @@ class DialogueOperation(Base):
     generation: Mapped[int] = mapped_column(BigInteger)
     retries_left: Mapped[int] = mapped_column(BigInteger)
     error: Mapped[str | None] = mapped_column(Text)
+    claim_token: Mapped[UUID | None]
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -47,6 +47,7 @@ class Input(BaseModel):
 
 
 class DialogueRetry(Input):
+    accept_unknown: StrictBool = False
     attempt_id: UUID
     turn_id: UUID
     step: str
@@ -502,11 +503,14 @@ def retry_dialogue(
         confirm_write_access(db, session_id, _auth)
         try:
             op = dialogue.retry_processing(
-                dialogue.repository(db, session_id, task_id, body.attempt_id),
+                dialogue.repository(
+                    db, session_id, task_id, body.attempt_id, processing_step=body.step
+                ),
                 body.turn_id,
                 body.step,
                 body.generation,
                 body.media_id,
+                body.accept_unknown,
             )
             return {
                 "attempt_id": op.attempt_id,
