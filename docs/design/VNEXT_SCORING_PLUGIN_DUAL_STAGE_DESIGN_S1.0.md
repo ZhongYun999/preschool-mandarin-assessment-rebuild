@@ -196,4 +196,6 @@ else:
 
 SCORING-01A 已实现整卷算法，SCORING-01B1～01B4 已实现 Instruction、Repetition、QA 和 Speaking 的自动评分与教师覆盖纯函数，QA 本地声学和 Speaking 声学 v2 已接入正式后台评价 Worker。现有 `iflytek-ise/1` 只支持 `read_sentence`。正式样卷同时有短词语和句子，生产插件注册前仍需支持 `read_word`，按冻结跟读目标选择评价类别并将其纳入冻结的 EvaluationPlan。
 
+SCORING-01B5A 已接入 Dialogue 正式文本评价，直接消费冻结逐轮 ASR。Dialogue 声学评价、单题转换及评分融合仍待实现。
+
 其余题型评分及评测需求、生产插件注册、发布预检、初始结算及教师复核接入待完成。接入时需传入冻结学段和采用分，并核对教师评分 API 对单题解释字段的安全投影。

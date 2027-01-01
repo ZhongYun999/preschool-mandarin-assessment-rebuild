@@ -340,6 +340,7 @@ def test_builder_assembles_only_existing_production_adapters(db):
     assert set(runtime.adapters) == {
         ("dashscope-qwen3-asr", "1"),
         ("qa-text-evaluation", "1"),
+        ("dialogue-text-evaluation", "1"),
         ("local-qa-acoustic", "1"),
         ("iflytek-ise", "1"),
         (QWEN_SOURCE, "1"),

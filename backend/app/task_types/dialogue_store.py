@@ -52,6 +52,18 @@ def confirmed_recognition(evidence_id, payload):
         raise ValueError("Unconfirmed ASR response")
 
 
+def recording_recognition(evidence_id, evidence, recording_id, sha256):
+    """Resolve confirmed recognition from its persisted recording evidence."""
+    payload = evidence["result"]["payload"]
+    if evidence["recording_id"] != str(recording_id) or evidence["sha256"] != sha256:
+        raise ValueError("Mismatched ASR recording")
+    if "audio_evidence" in payload:
+        media = payload["audio_evidence"]
+        if media["recording_id"] != evidence["recording_id"] or media["original_sha256"] != sha256:
+            raise ValueError("Mismatched ASR source")
+    return confirmed_recognition(evidence_id, payload)
+
+
 def _restore_turn(row, audio, prompt, plays, saved, op):
     first = row.position == 1
     if first and audio:

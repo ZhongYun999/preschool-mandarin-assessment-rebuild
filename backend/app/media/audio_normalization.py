@@ -65,6 +65,13 @@ def matches(info: AudioInfo, spec: AudioSpec) -> bool:
     )
 
 
+def processing_identity(original_sha256, spec):
+    identity = {"original_sha256": original_sha256, "spec": spec}
+    return hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
 def prepare_audio(
     recording: dict,
     spec: AudioSpec,
@@ -76,10 +83,7 @@ def prepare_audio(
     version = tools.version()
     if version != spec.ffmpeg_version or tools.version(probe=True) != spec.ffprobe_version:
         raise AudioError("AUDIO_TOOL_VERSION_MISMATCH")
-    identity = {"original_sha256": recording["sha256"], "spec": asdict(spec)}
-    processing_id = hashlib.sha256(
-        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    processing_id = processing_identity(recording["sha256"], asdict(spec))
     derived_store.root.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(prefix=".audio-", dir=derived_store.root) as tmp:
         root = Path(tmp)
