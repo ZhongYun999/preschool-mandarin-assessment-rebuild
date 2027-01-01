@@ -1,5 +1,6 @@
 """Offline publication, immutable plans and real trial_2026 settlement."""
 
+import json
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from test_paper import draft
 from test_publication import TEST_AUDIO_CONFIG
 from test_taskbank import CONTENT, write
 from test_teacher_api import AUTH
+from test_teacher_papers import AUDIO_CONFIG
 from test_trial_2026_dialogue_scoring import evidence as dialogue_evidence
 from test_trial_2026_qa_scoring import inputs as qa_evidence
 from test_trial_2026_speaking_scoring import evidence as speaking_evidence
@@ -128,11 +130,38 @@ def test_production_registry_publishes_only_required_sources(
     if grade == "大班":
         monkeypatch.setenv("TRIAL_2026_SPEAKING_TEXT_MODEL", "deepseek-flash")
     paper, version = make_draft(db, bank, grade)
+    monkeypatch.setenv("FIXED_AUDIO_CONFIG_JSON", json.dumps(AUDIO_CONFIG))
+    preview = client.get(f"/teacher/papers/{paper}/publication-preflight", headers=AUTH)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["valid"]
     with Session(db) as session, session.begin():
         session.execute(text("SET TRANSACTION READ ONLY"))
         draft_result = preflight_publication(session, paper)
         assert draft_result.valid, draft_result
         assert session.scalar(select(func.count()).select_from(EvaluationPlan)) == 0
+    for entry, row in zip(draft_result.entries, preview.json()["entries"], strict=True):
+        assert row["paper_entry_id"] == str(entry.entry_id)
+        assert row["requirements"] == [
+            {
+                "source": req["source"],
+                "version": req["version"],
+                "depends_on": req.get("depends_on"),
+                "category": req["parameters"].get("category"),
+            }
+            for req in entry.requirements
+        ]
+    for private in (
+        "offline-space",
+        "offline-qwen-key",
+        "offline-chat-key",
+        "offline-ise-secret",
+        "endpoint",
+        "prompt_sha256",
+        "prompt_version",
+        "audio_spec",
+        "parameters",
+    ):
+        assert private not in preview.text
     published = freeze(db, paper, version)
     assert published == draft_result
     types = {}
@@ -184,12 +213,22 @@ def test_production_registry_publishes_only_required_sources(
 
 
 @pytest.mark.parametrize("damage", ["count", "grade", "mix"])
-def test_structure_blocks_publication(db, bank, deployment, damage):
+def test_structure_blocks_publication(db, bank, client, deployment, monkeypatch, damage):
     paper, version = make_draft(db, bank, "小班", damage=damage)
     with pytest.raises(PublicationBlocked) as rejected:
         freeze(db, paper, version)
     expected = {"count": "十个", "grade": "同一学段", "mix": "矩阵"}[damage]
     assert any(expected in blocker for blocker in rejected.value.result.blockers)
+    monkeypatch.setenv("FIXED_AUDIO_CONFIG_JSON", json.dumps(AUDIO_CONFIG))
+    url = f"/teacher/papers/{paper}"
+    preview = client.get(f"{url}/publication-preflight", headers=AUTH)
+    response = client.post(f"{url}/publish", headers=AUTH, json={"expected_version": version})
+    assert preview.status_code == 200
+    assert response.status_code == 409
+    assert response.json()["detail"] == preview.json()
+    assert preview.json()["entries"][5]["requirements"] == [
+        {"source": "iflytek-ise", "version": "1", "depends_on": None, "category": "read_word"}
+    ]
     with Session(db) as session:
         assert session.scalar(select(func.count()).select_from(EvaluationPlan)) == 0
 
