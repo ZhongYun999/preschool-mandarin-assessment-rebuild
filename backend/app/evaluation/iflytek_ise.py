@@ -128,9 +128,7 @@ def parse_xml(xml, category="read_sentence"):
                 raise ValueError
             values[key] = value
         total = values["total_score"]
-        if not rejected_result and (
-            total is None or (category == "read_word" and not 0 <= total <= 100)
-        ):
+        if not rejected_result and (total is None or not 0 <= total <= 100):
             raise ValueError
         details = [
             {"level": child.tag, "attributes": dict(child.attrib)}
@@ -381,6 +379,7 @@ class IseRepetition:
             and isinstance(scores, dict)
             and set(scores) == set(SCORES)
             and type(scores["total_score"]) in (int, float)
+            and 0 <= scores["total_score"] <= 100
             and all(
                 value is None or (type(value) in (int, float) and math.isfinite(value))
                 for value in scores.values()

@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 
 from app.evaluation import iflytek_ise as ise
 from app.evaluation.models import EvaluationDiagnosticEvidence, EvaluationJob, RawEvaluation
+from app.evaluation.worker import AdapterResult
 from app.media.audio_inspection import AudioTools
 from app.media.audio_normalization import AudioSpec
 from app.papers.paper import EvaluationPlan
@@ -123,8 +124,6 @@ def test_read_word_total_and_details():
         response_xml("read_word", 'total_score="invalid"'),
         response_xml("read_word", 'total_score="NaN"'),
         response_xml("read_word", 'total_score="Infinity"'),
-        response_xml("read_word", 'total_score="-1"'),
-        response_xml("read_word", 'total_score="101"'),
         response_xml("read_word", 'total_score="80" tone_score="NaN"'),
         '<xml_result><read_word total_score="80"/></xml_result>',
         (
@@ -160,11 +159,64 @@ def test_read_word_requires_unambiguous_matching_total(xml):
 
 @pytest.mark.parametrize("category", ["read_word", "read_sentence"])
 @pytest.mark.parametrize(
+    ("total", "valid"),
+    [
+        (0, True),
+        (100, True),
+        (-1, False),
+        (101, False),
+        (float("nan"), False),
+        (float("inf"), False),
+    ],
+)
+def test_successful_total_score_range(category, total, valid):
+    xml = response_xml(category, f'total_score="{total}"')
+    if valid:
+        assert ise.parse_xml(xml, category=category)["scores"]["total_score"] == total
+    else:
+        with pytest.raises(ValueError, match="Invalid ISE response"):
+            ise.parse_xml(xml, category=category)
+
+
+@pytest.mark.parametrize("category", ["read_word", "read_sentence"])
+@pytest.mark.parametrize(
+    ("total", "valid"),
+    [
+        (0, True),
+        (100, True),
+        (-1, False),
+        (101, False),
+        (float("nan"), False),
+        (float("inf"), False),
+    ],
+)
+def test_validate_result_requires_valid_total_score(category, total, valid):
+    params = parameters(category)
+    xml = response_xml(category, 'total_score="80"')
+    payload = ise.parse_xml(xml, category=category)
+    payload["scores"]["total_score"] = total
+    payload["audio_evidence"] = {}
+    payload["request"] = {
+        "category": category,
+        "group": "pupil",
+        "grade": None,
+        "protocol_version": "iflytek-ise-streaming-v2",
+    }
+    result = AdapterResult(payload=payload, provider="iflytek", model=ise.MODEL, engine_version="1")
+    assert (
+        ise.IseRepetition(None, None, None).validate_result(result, {"parameters": params}) is valid
+    )
+
+
+@pytest.mark.parametrize("category", ["read_word", "read_sentence"])
+@pytest.mark.parametrize(
     "scenario",
     [
         "ready",
         "zero",
         "optional",
+        "below_range",
+        "above_range",
         "rejected",
         "rejected_nonfinite",
         "exception",
@@ -206,7 +258,7 @@ def test_repetition_to_ise_worker(db, client, repetition, monkeypatch, category,
     recording = common.start_rec(client, flow, attempt).json()["recording_id"]
     assert common.upload(client, flow, attempt, recording).status_code == 200
     submission = common.submit_http(client, flow, attempt, recording).json()["submission_id"]
-    expected_total = 0 if scenario == "zero" else 88.5
+    expected_total = {"zero": 0, "below_range": -1, "above_range": 101}.get(scenario, 88.5)
     xml = response_xml(
         category,
         f'total_score="{expected_total}" is_rejected="false" except_info="0" accuracy_score="91"',
@@ -219,7 +271,9 @@ def test_repetition_to_ise_worker(db, client, repetition, monkeypatch, category,
         if scenario == "rejected_nonfinite":
             xml = xml.replace('total_score="88.5"', 'total_score="NaN"')
     if scenario == "exception":
-        xml = xml.replace('except_info="0"', 'except_info="28676"')
+        xml = xml.replace('except_info="0"', 'except_info="28676"').replace(
+            'total_score="88.5"', 'total_score="101"'
+        )
     elif scenario == "wrong_category":
         other = "read_word" if category == "read_sentence" else "read_sentence"
         xml = xml.replace(category, other)
@@ -248,6 +302,8 @@ def test_repetition_to_ise_worker(db, client, repetition, monkeypatch, category,
             "ready": "READY",
             "zero": "READY",
             "optional": "READY",
+            "below_range": "INVALID",
+            "above_range": "INVALID",
             "rejected": "FAILED",
             "rejected_nonfinite": "FAILED",
             "exception": "FAILED",
@@ -256,7 +312,9 @@ def test_repetition_to_ise_worker(db, client, repetition, monkeypatch, category,
             "timeout": "UNKNOWN",
             "provider_error": "FAILED",
         }[scenario]
-        assert raw.status == expected
+        assert job.status == raw.status == expected
+        if expected == "INVALID":
+            assert raw.payload is None and raw.error_code == "INVALID_RESULT"
         if expected == "READY":
             assert raw.payload["scores"]["total_score"] == expected_total
             assert raw.payload["scores"]["accuracy_score"] == (
