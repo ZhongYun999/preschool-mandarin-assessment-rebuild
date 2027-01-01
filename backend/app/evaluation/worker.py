@@ -31,6 +31,7 @@ from app.evaluation.source_identity import (
     speaking_source,
     valid_speaking_consumption,
 )
+from app.evaluation.speaking_acoustic_contract import CONTRACTS as SPEAKING_ACOUSTIC_CONTRACTS
 from app.evaluation.upstream_evidence import upstream_asr
 from app.media.recording_store import RecordingStore
 from app.papers.paper import EvaluationPlan, PaperEntry
@@ -657,10 +658,14 @@ def recover_expired(session: Session, *, limit: int | None = None, scope: str | 
         )
     ).all()
     for job in jobs:
-        if job.dispatch_started_at is None or (
-            job.requirement.get("source"),
-            job.requirement.get("version"),
-        ) == ("local-speaking-acoustic", "1"):
+        if (
+            job.dispatch_started_at is None
+            or (
+                job.requirement.get("source"),
+                job.requirement.get("version"),
+            )
+            in SPEAKING_ACOUSTIC_CONTRACTS
+        ):
             job.status, job.error_code = "WAITING", None
             job.claim_token, job.lease_until = None, None
             if scope is not None:

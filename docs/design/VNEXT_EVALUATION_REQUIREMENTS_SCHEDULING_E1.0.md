@@ -60,6 +60,8 @@ class ContentScoringV1:
 
 `local-qa-acoustic/1` 已由通用后台 Worker 消费。它只依赖冻结的 QA 回答录音，可以与 ASR 独立调度。后续 `trial_2026` 正式插件的 QA 需求为 `dashscope-qwen3-asr/1`、依赖该 ASR 的 `qa-text-evaluation/1` 和独立的 `local-qa-acoustic/1`。
 
+后续 `trial_2026` 的 Speaking 冻结计划只选一个正式文本供应商（`dashscope-speaking-text/1` 或 `deepseek-speaking-text/1`），其上游为全量分段 `dashscope-speaking-qwen3-asr/1`。独立的 `local-speaking-acoustic/2` 仅依赖冻结录音。后台 Speaking 专用调度按声学合同版本消费 v1 和 v2。
+
 ## 6. ISE 对开放题的特殊要求
 
 保留开放题 ISE 适配能力 **不意味着** 已批准“用儿童 ASR 转写作为 ISE 参考文本”的所有场景。必须为将来真正使用 ISE 的插件单独明确：

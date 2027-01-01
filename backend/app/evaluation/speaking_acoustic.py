@@ -14,10 +14,16 @@ from app.evaluation.identity import InputIdentityConflict
 from app.evaluation.source_identity import speaking_source
 from app.evaluation.speaking_acoustic_contract import (
     ALGORITHM,
+    ALGORITHM_V2,
+    CONTRACTS,
     SCHEMA,
+    SCHEMA_V2,
     SOURCE,
     VERSION,
+    VERSION_V2,
+    aggregate_v2,
     valid_parameters,
+    valid_v2_payload,
 )
 from app.evaluation.worker import (
     AdapterResult,
@@ -30,6 +36,7 @@ from app.evaluation.worker import (
 )
 from app.media.audio_inspection import AudioError
 from app.media.audio_normalization import AudioSpec, prepare_audio
+from app.media.pcm_energy import measure_internal_energy
 from app.papers.paper import EvaluationPlan, PaperEntry
 from app.scoring.registry import PRODUCTION_REGISTRY
 from app.taskbank.models import TaskRevision
@@ -103,7 +110,8 @@ def aggregate(segments):
 
 
 class AcousticAdapter:
-    def __init__(self, source, consumption, original_store, derived_store):
+    def __init__(self, source, consumption, original_store, derived_store, *, version=VERSION):
+        self.version = version
         self.source, self.consumption = source, consumption
         self.original_store, self.derived_store = original_store, derived_store
 
@@ -121,8 +129,10 @@ class AcousticAdapter:
 
     def evaluate(self, inputs, requirement):
         params = requirement["parameters"]
-        if not valid_parameters(params):
+        if not valid_parameters(params, self.version):
             raise KnownFailure("ACOUSTIC_CONTRACT_UNAVAILABLE")
+        v2 = self.version == VERSION_V2
+        algorithm = ALGORITHM_V2 if v2 else ALGORITHM
         results = []
         for item, original in zip(
             inputs.payload["audio_inputs"], self.source["segments"], strict=True
@@ -145,7 +155,13 @@ class AcousticAdapter:
                     if digest.hexdigest() != item["sha256"]:
                         raise ValueError("Audio digest mismatch")
                     verified.seek(0)
-                    metrics = measure(verified, params)
+                    metrics = (
+                        measure_internal_energy(verified, params)
+                        if v2
+                        else measure(verified, params)
+                    )
+            except (AudioError, wave.Error, EOFError) as exc:
+                raise KnownFailure("ACOUSTIC_AUDIO_INVALID") from exc
             except (OSError, ValueError):
                 raise KnownFailure("ACOUSTIC_AUDIO_UNAVAILABLE") from None
             results.append(
@@ -161,21 +177,27 @@ class AcousticAdapter:
             )
         return AdapterResult(
             payload={
-                "schema": SCHEMA,
+                "schema": SCHEMA_V2 if v2 else SCHEMA,
                 "submission_id": inputs.payload["submission_id"],
                 "speaking_source_sha256": inputs.payload["source_sha256"],
-                "contract": {"source": SOURCE, "version": VERSION},
-                "algorithm": ALGORITHM,
+                "contract": {"source": SOURCE, "version": self.version},
+                "algorithm": algorithm,
                 "audio_spec": params["audio_spec"],
                 "segments": results,
-                "aggregate": aggregate(results),
+                "aggregate": aggregate_v2(results) if v2 else aggregate(results),
             },
             provider="local",
-            model=ALGORITHM,
-            engine_version=ALGORITHM,
+            model=algorithm,
+            engine_version=algorithm,
         )
 
     def validate_result(self, result, requirement):
+        if self.version == VERSION_V2:
+            return (result.provider, result.model, result.engine_version) == (
+                "local",
+                ALGORITHM_V2,
+                ALGORITHM_V2,
+            ) and valid_v2_payload(result.payload, requirement, self.source, self.consumption)
         try:
             payload = result.payload
             segments = payload["segments"]
@@ -284,8 +306,8 @@ def prepare_adapter(engine, job_id, original_store, derived_store, tools, *, sco
         revision = session.get(TaskRevision, entry.task_revision_id)
         plan = session.get(EvaluationPlan, entry.paper_entry_id)
         if (
-            (requirement.get("source"), requirement.get("version")) != (SOURCE, VERSION)
-            or not valid_parameters(requirement.get("parameters"))
+            (requirement.get("source"), requirement.get("version")) not in CONTRACTS
+            or not valid_parameters(requirement.get("parameters"), requirement["version"])
             or plan is None
             or plan.task_revision_id != revision.task_revision_id
             or job.requirement_index < 0
@@ -328,6 +350,7 @@ def prepare_adapter(engine, job_id, original_store, derived_store, tools, *, sco
         },
         original_store,
         derived_store,
+        version=requirement["version"],
     )
 
 
@@ -349,7 +372,7 @@ def run_job(
         engine,
         job_id,
         registry=PRODUCTION_REGISTRY,
-        adapters={(SOURCE, VERSION): adapter},
+        adapters={(SOURCE, adapter.version): adapter},
         lease=lease,
         recording_store=original_store,
         derived_recording_store=derived_store,

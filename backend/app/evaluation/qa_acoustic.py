@@ -1,7 +1,5 @@
 """Measure the single frozen QA recording through the generic evaluation worker."""
 
-import math
-import struct
 import tempfile
 import wave
 from dataclasses import asdict
@@ -12,51 +10,20 @@ from app.evaluation.source_identity import recording_input
 from app.evaluation.worker import AdapterResult, InputSnapshot, KnownFailure
 from app.media.audio_inspection import AudioError, verified_copy
 from app.media.audio_normalization import AudioSpec, prepare_audio
+from app.media.pcm_energy import mean_active_frame_dbfs, measure_internal_energy
 
 
 def measure(stream, params):
-    """Measure RMS in PCM frames and count only gaps enclosed by active frames."""
-    rate = contract.SAMPLE_RATE
-    with wave.open(stream, "rb") as wav:
-        if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getcomptype()) != (
-            1,
-            2,
-            rate,
-            "NONE",
-        ):
-            raise AudioError("ACOUSTIC_AUDIO_INVALID")
-        frames = wav.getnframes()
-        if not frames:
-            raise AudioError("ACOUSTIC_AUDIO_INVALID")
-        active = active_frames = gap = gaps = 0
-        rms_sum = 0.0
-        threshold = 32768 * params["active_rms_ratio"]
-        window = params["frame_samples"]
-        for start in range(0, frames, window):
-            length = min(window, frames - start)
-            raw = wav.readframes(length)
-            if len(raw) != length * 2:
-                raise AudioError("ACOUSTIC_AUDIO_INVALID")
-            rms = math.sqrt(
-                sum(sample * sample for (sample,) in struct.iter_unpack("<h", raw)) / length
-            )
-            if rms >= threshold:
-                if active_frames and gap >= params["long_gap_samples"]:
-                    gaps += 1
-                gap = 0
-                active += length
-                active_frames += 1
-                rms_sum += rms
-            else:
-                gap += length
+    stats = measure_internal_energy(stream, params)
+    frames, active = stats["total_samples"], stats["active_samples"]
     return {
-        "audio_duration_seconds": frames / rate,
-        "energy_active_duration_seconds": active / rate,
+        "audio_duration_seconds": frames / contract.SAMPLE_RATE,
+        "energy_active_duration_seconds": active / contract.SAMPLE_RATE,
         "energy_active_ratio": active / frames,
-        "mean_active_frame_rms_dbfs": 20 * math.log10(rms_sum / active_frames / 32768)
-        if active_frames
-        else None,
-        "internal_long_low_energy_gap_count": gaps,
+        "mean_active_frame_rms_dbfs": mean_active_frame_dbfs(
+            stats["active_frame_rms_sum"], stats["active_frames"]
+        ),
+        "internal_long_low_energy_gap_count": stats["internal_long_low_energy_gap_count"],
     }
 
 
