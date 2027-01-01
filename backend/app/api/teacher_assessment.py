@@ -19,7 +19,11 @@ from app.media.fixed_audio import AudioStore
 from app.papers.paper import Paper, PaperEntry
 from app.scoring.registry import Registry
 from app.scoring.review_policy import PolicyUndetermined, validate_policy
-from app.sessions.assessment_session import AssessmentSession, create_session
+from app.sessions.assessment_session import (
+    TEACHER_MANAGEMENT_SCOPE,
+    AssessmentSession,
+    create_session,
+)
 from app.sessions.credentials import SessionCredential
 from app.task_types.speaking import SpeakingPolicy
 
@@ -27,7 +31,6 @@ router = APIRouter(prefix="/teacher/assessment", dependencies=[Depends(require_t
 db_dependency = Depends(get_db)
 audio_dependency = Depends(get_audio_store)
 registry_dependency = Depends(get_scoring_registry)
-_MANAGEMENT_SCOPE = "teacher-management"
 
 
 class SpeakingPolicyInput(BaseModel):
@@ -122,14 +125,14 @@ def create_assessment(
         with db.begin():
             existing = db.scalar(
                 select(AssessmentSession.session_id).where(
-                    AssessmentSession.scope == _MANAGEMENT_SCOPE,
+                    AssessmentSession.scope == TEACHER_MANAGEMENT_SCOPE,
                     AssessmentSession.create_request_id == body.create_request_id,
                 )
             )
             owner = create_session(
                 db,
                 paper_id=body.paper_id,
-                scope=_MANAGEMENT_SCOPE,
+                scope=TEACHER_MANAGEMENT_SCOPE,
                 create_request_id=body.create_request_id,
                 review_policy=body.review_policy,
                 store=store,

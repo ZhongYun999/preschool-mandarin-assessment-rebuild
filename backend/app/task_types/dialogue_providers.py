@@ -107,7 +107,9 @@ class CosyVoice:
             raise KnownFailure("TTS_" + exc.category.upper()) from None
 
 
-def build_worker(engine, *, region, workspace, tts_config, recordings=None, audio=None):
+def build_worker(
+    engine, *, region, workspace, tts_config, recordings=None, audio=None, recognition=None
+):
     prompt = os.environ.get("DIALOGUE_PROMPT_FILE")
     if not prompt or not Path(prompt).read_text(encoding="utf-8").strip():
         raise ValueError("Missing Dialogue system prompt")
@@ -116,14 +118,16 @@ def build_worker(engine, *, region, workspace, tts_config, recordings=None, audi
     config.setdefault("workspace", workspace)
     synth = DashScopeSynthesizer()
     synth.validate(config)
-    tools = AudioTools()
-    requirement = process_requirement(tools, region, workspace)
     recordings = recordings or RecordingStore()
+    if recognition is None:
+        tools = AudioTools()
+        requirement = process_requirement(tools, region, workspace)
+        recognition = QwenRecognition(DashScopeASR(recordings, recordings, tools), requirement)
     return DialogueWorker(
         engine,
         recordings,
         audio or AudioStore(),
-        QwenRecognition(DashScopeASR(recordings, recordings, tools), requirement),
+        recognition,
         DialogueFollowup(engine),
         CosyVoice(synth),
         Path(prompt),
