@@ -62,6 +62,8 @@ class ContentScoringV1:
 
 后续 `trial_2026` 的 Speaking 冻结计划只选一个正式文本供应商（`dashscope-speaking-text/1` 或 `deepseek-speaking-text/1`），其上游为全量分段 `dashscope-speaking-qwen3-asr/1`。独立的 `local-speaking-acoustic/2` 仅依赖冻结录音。后台 Speaking 专用调度按声学合同版本消费 v1 和 v2。
 
+通用后台 Worker 支持 `dialogue-text-evaluation/1`。发布计划冻结合同和 Prompt 版本／SHA；执行快照绑定当次实际选用的 Qwen 或 DeepSeek 配置。该来源直接消费已提交的过程 ASR 证据，冻结计划仅声明文本合同，无额外 ASR Job 或 `depends_on`。
+
 ## 6. ISE 对开放题的特殊要求
 
 保留开放题 ISE 适配能力 **不意味着** 已批准“用儿童 ASR 转写作为 ISE 参考文本”的所有场景。必须为将来真正使用 ISE 的插件单独明确：

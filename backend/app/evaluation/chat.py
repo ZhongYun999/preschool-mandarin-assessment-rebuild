@@ -17,6 +17,36 @@ def endpoint(config):
     raise ValueError("Unsupported chat provider")
 
 
+def execution_snapshot(config, credential, now, *, evaluation):
+    return {
+        "provider": config.provider,
+        "model": config.model,
+        "execution_contract": f"{config.provider}-{evaluation}-text/1",
+        "endpoint": endpoint(config),
+        "api_version": "dashscope-chat-json-v1"
+        if config.provider == "dashscope"
+        else "deepseek-chat-json-v1",
+        "region": config.region,
+        "workspace": config.workspace,
+        "request_parameters": {
+            "temperature": 1,
+            "max_tokens": 2048,
+            "response_format": {"type": "json_object"},
+            "stream": False,
+            **(
+                {"enable_thinking": False}
+                if config.provider == "dashscope"
+                else {"thinking": {"type": "disabled"}}
+            ),
+        },
+        "config_revision": config.revision,
+        "config_id": str(config.config_id),
+        "credential_id": str(credential.credential_id),
+        "credential_version": credential.version,
+        "started_at": now.isoformat(),
+    }
+
+
 @dataclass(frozen=True)
 class ChatReply:
     content: str

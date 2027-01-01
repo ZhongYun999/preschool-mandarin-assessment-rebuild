@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 
 from app.evaluation import provider_config
 from app.evaluation import qa_formal_text_contract as business
-from app.evaluation.chat import ChatClient, endpoint
+from app.evaluation.chat import ChatClient, execution_snapshot
 from app.evaluation.speaking_text_providers import _safe_id
 from app.evaluation.worker import AdapterResult, KnownFailure
 
@@ -122,33 +122,7 @@ class DynamicQAText:
 
     def prepare_execution(self, session, now):
         config, credential, key = provider_config.resolve(session)
-        snapshot = {
-            "provider": config.provider,
-            "model": config.model,
-            "execution_contract": f"{config.provider}-qa-text/1",
-            "endpoint": endpoint(config),
-            "api_version": "dashscope-chat-json-v1"
-            if config.provider == "dashscope"
-            else "deepseek-chat-json-v1",
-            "region": config.region,
-            "workspace": config.workspace,
-            "request_parameters": {
-                "temperature": 1,
-                "max_tokens": 2048,
-                "response_format": {"type": "json_object"},
-                "stream": False,
-                **(
-                    {"enable_thinking": False}
-                    if config.provider == "dashscope"
-                    else {"thinking": {"type": "disabled"}}
-                ),
-            },
-            "config_revision": config.revision,
-            "config_id": str(config.config_id),
-            "credential_id": str(credential.credential_id),
-            "credential_version": credential.version,
-            "started_at": now.isoformat(),
-        }
+        snapshot = execution_snapshot(config, credential, now, evaluation="qa")
         return snapshot, BoundQAAdapter(
             snapshot, key, self.timeout, self.client_factories.get(config.provider)
         )

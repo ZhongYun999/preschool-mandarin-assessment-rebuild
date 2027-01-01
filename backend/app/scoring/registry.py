@@ -353,11 +353,27 @@ SPEAKING_ACOUSTIC_V2_CONTRACT = EvaluationContract(
 )
 
 
+def _dialogue_text_parameters(params):
+    from app.evaluation.dialogue_text_contract import valid_parameters
+
+    return valid_parameters(params)
+
+
+DIALOGUE_TEXT_CONTRACT = EvaluationContract(
+    "dialogue-text-evaluation",
+    "1",
+    frozenset({"dialogue"}),
+    _dialogue_text_parameters,
+    lambda payload: payload["evaluation"]["review_recommended"],
+)
+
+
 PRODUCTION_REGISTRY = Registry(
     contracts=[
         QWEN_ASR_CONTRACT,
         ISE_REPETITION_CONTRACT,
         QA_FORMAL_TEXT_CONTRACT,
+        DIALOGUE_TEXT_CONTRACT,
         QA_ACOUSTIC_CONTRACT,
         SPEAKING_ACOUSTIC_V2_CONTRACT,
         SPEAKING_QWEN_ASR_CONTRACT,

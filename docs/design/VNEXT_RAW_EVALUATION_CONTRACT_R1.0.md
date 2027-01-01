@@ -98,6 +98,12 @@
 
 历史 Dialogue 的 `speech_clarity_fluency_score` 来自另外的本地声学计算；每轮 `completed_play_count` 和扣分也由旧后端实现，不是 LLM 输出。在 VNext，应读取稳定的 Submission/Turn 重播事实，不照搬旧版 `max(0, completed_play_count-2)` 的业务语义。
 
+#### VNext 正式 Dialogue 文本合同 `dialogue-text-evaluation/1`
+
+- 从正式 Submission 的 `dialogue-input-v1` 读取冻结目标轮数及有序问答，核验 Turn、已保存录音和确认 ASR 证据的归属与身份。评价消费冻结转写，`input_refs` 保存逐轮录音 SHA、ASR 证据身份及摘要。
+- 一次评价覆盖全部轮次。模型只接收冻结题目文字资料及逐轮问题、转写与可用性语义。初始 GUIDE 不进入问答内容，重听次数、音频证据及 ASR 置信度不进入文本请求。
+- 合法档位为参与互动和情境切题与语用各 0.25／0.5／1／1.5，词汇语法 0.25／0.5／0.75／1。结果保存三项分值及理由、复核建议及理由、合同和 Prompt 身份、供应商执行元数据。全部无可用转写或模型报告证据不足时，评价失败并保留技术状态。
+
 ### 5.3 Speaking（说话题）历史文本评分合同
 
 - `content_coherence_score`：内容组织连贯，旧档位 `0.5/1/1.5/2`

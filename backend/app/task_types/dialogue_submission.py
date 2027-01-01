@@ -6,25 +6,16 @@ from app.media.recording import Recording
 from app.sessions.assessment_session import AssessmentSession, _identity
 from app.sessions.submission import Submission, _accept_submission, _locked
 from app.task_types.dialogue_models import DialogueTurn
-from app.task_types.dialogue_store import DialogueStore, confirmed_recognition
+from app.task_types.dialogue_store import DialogueStore, recording_recognition
 
 
 def _check_evidence(answer, evidence):
     try:
-        result = evidence["result"]["payload"]
-        recognition = answer.recognition
-        # The real ASR adapter additionally records the input to normalization.
-        if "audio_evidence" in result:
-            media = result["audio_evidence"]
-            if (
-                media["recording_id"] != evidence["recording_id"]
-                or media["original_sha256"] != evidence["sha256"]
-            ):
-                raise ValueError("Mismatched ASR source")
         if (
-            evidence["recording_id"] == str(answer.recording_id)
-            and evidence["sha256"] == answer.audio.sha256
-            and confirmed_recognition(recognition.evidence_id, result) == recognition
+            recording_recognition(
+                answer.recognition.evidence_id, evidence, answer.recording_id, answer.audio.sha256
+            )
+            == answer.recognition
         ):
             return
     except (KeyError, TypeError, ValueError):
