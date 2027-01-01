@@ -22,6 +22,7 @@ class EntryPreflight:
     task_type: str
     requirements: list[dict[str, Any]]
     fixed_audio: dict[str, str]
+    new_audio_roles: tuple[str, ...]
     blockers: list[str]
 
 
@@ -41,6 +42,10 @@ class PublicationBlocked(ValueError):
     def __init__(self, result: PublicationPreflight):
         super().__init__("Publication preflight failed")
         self.result = result
+
+
+class PublicationAudioConfigInvalid(ValueError):
+    """New fixed audio requires a valid synthesis configuration."""
 
 
 def select_plugin(
@@ -97,6 +102,13 @@ def preflight_publication(
         )
         if len(rows) != entry_count or len({row[0].position for row in rows}) != len(rows):
             blockers.append("Paper entry references or positions are invalid")
+        existing_audio = set(
+            session.execute(
+                select(FixedAudio.paper_entry_id, FixedAudio.role)
+                .join(PaperEntry)
+                .where(PaperEntry.paper_id == paper_id)
+            )
+        )
         results = []
         for entry, revision, identity, inherited in rows:
             errors = []
@@ -144,6 +156,9 @@ def preflight_publication(
                     revision.task_type,
                     requirements,
                     audio,
+                    tuple(
+                        role for role in audio if (entry.paper_entry_id, role) not in existing_audio
+                    ),
                     errors,
                 )
             )
@@ -162,6 +177,11 @@ def publish(
     result = preflight_publication(session, paper_id, registry)
     if not result.valid:
         raise PublicationBlocked(result)
+    if any(entry.new_audio_roles for entry in result.entries):
+        try:
+            audio_config = validate_config(audio_config)
+        except ValueError as exc:
+            raise PublicationAudioConfigInvalid(str(exc)) from exc
     for entry in result.entries:
         if session.get(EvaluationPlan, entry.entry_id) is None:
             session.add(
@@ -173,16 +193,8 @@ def publish(
                     requirements=entry.requirements,
                 )
             )
-        existing = {
-            row.role: row
-            for row in session.scalars(
-                select(FixedAudio).where(FixedAudio.paper_entry_id == entry.entry_id)
-            ).all()
-        }
-        for role, source in entry.fixed_audio.items():
-            if role in existing:
-                continue
-            config = validate_config(audio_config)
+        for role in entry.new_audio_roles:
+            source = entry.fixed_audio[role]
             session.add(
                 FixedAudio(
                     audio_id=uuid4(),
@@ -191,7 +203,7 @@ def publish(
                     role=role,
                     source_text=source,
                     text_sha256=text_hash(source),
-                    config=config,
+                    config=audio_config,
                     status="PENDING",
                 )
             )
