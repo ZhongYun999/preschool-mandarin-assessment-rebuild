@@ -105,7 +105,46 @@ class Claim:
     derived_recording_store: RecordingStore | None = None
 
 
-def schedule(session: Session, *, limit: int | None = None, scope: str | None = None) -> int:
+def _frozen_requirement(intent, task, plan):
+    if (
+        task.paper_entry_id != intent.paper_entry_id
+        or intent.requirement_index < 0
+        or intent.requirement_index >= len(plan.requirements)
+    ):
+        raise ValueError("Evaluation intent does not match its frozen plan")
+    requirement = plan.requirements[intent.requirement_index]
+    if (
+        not isinstance(requirement, dict)
+        or set(requirement)
+        not in (
+            {"source", "version", "parameters"},
+            {"source", "version", "parameters", "depends_on"},
+        )
+        or not isinstance(requirement["source"], str)
+        or not isinstance(requirement["version"], str)
+        or not isinstance(requirement["parameters"], dict)
+    ):
+        raise ValueError("Invalid frozen evaluation requirement")
+    return requirement
+
+
+def _intent_candidates(session, query, limit, *, scan_past_invalid):
+    page = query.limit(limit)
+    while True:
+        rows = session.execute(page).all()
+        yield from rows
+        if not scan_past_invalid or not limit or len(rows) < limit:
+            return
+        page = query.where(EvaluationIntent.intent_id > rows[-1][0].intent_id).limit(limit)
+
+
+def schedule(
+    session: Session,
+    *,
+    limit: int | None = None,
+    scope: str | None = None,
+    skip_invalid: bool = False,
+) -> int:
     """Create at most one job per genuine, frozen intent in the caller transaction."""
     query = (
         select(EvaluationIntent, Submission, SessionTask, EvaluationPlan)
@@ -114,7 +153,6 @@ def schedule(session: Session, *, limit: int | None = None, scope: str | None = 
         .join(EvaluationPlan, EvaluationPlan.paper_entry_id == EvaluationIntent.paper_entry_id)
         .where(EvaluationIntent.scheduled_at.is_(None))
         .order_by(EvaluationIntent.intent_id)
-        .limit(limit)
     )
     if scope is not None:
         query = (
@@ -122,28 +160,24 @@ def schedule(session: Session, *, limit: int | None = None, scope: str | None = 
             .where(AssessmentSession.scope == scope)
             .with_for_update(of=EvaluationIntent, skip_locked=True)
         )
-    rows = session.execute(query).all()
     count = 0
-    for intent, submission, task, plan in rows:
-        if (
-            task.paper_entry_id != intent.paper_entry_id
-            or intent.requirement_index < 0
-            or intent.requirement_index >= len(plan.requirements)
-        ):
-            raise ValueError("Evaluation intent does not match its frozen plan")
-        requirement = plan.requirements[intent.requirement_index]
-        if (
-            not isinstance(requirement, dict)
-            or set(requirement)
-            not in (
-                {"source", "version", "parameters"},
-                {"source", "version", "parameters", "depends_on"},
+    for intent, submission, task, plan in _intent_candidates(
+        session, query, limit, scan_past_invalid=skip_invalid
+    ):
+        try:
+            requirement = _frozen_requirement(intent, task, plan)
+        except ValueError as exc:
+            if not skip_invalid:
+                raise
+            LOG.warning(
+                "Evaluation intent=%s submission=%s paper_entry=%s requirement_index=%s rejected: %s",
+                intent.intent_id,
+                intent.submission_id,
+                intent.paper_entry_id,
+                intent.requirement_index,
+                exc,
             )
-            or not isinstance(requirement["source"], str)
-            or not isinstance(requirement["version"], str)
-            or not isinstance(requirement["parameters"], dict)
-        ):
-            raise ValueError("Invalid frozen evaluation requirement")
+            continue
         created = session.scalar(
             insert(EvaluationJob)
             .values(
@@ -172,6 +206,8 @@ def schedule(session: Session, *, limit: int | None = None, scope: str | None = 
         # The conditional update can lose to another dispatcher. Refresh on
         # subsequent ORM reads instead of exposing a stale pending marker.
         session.expire(intent, ["scheduled_at"])
+        if skip_invalid and count == limit:
+            break
     return count
 
 
@@ -685,7 +721,7 @@ def run_once(
     if not isinstance(lease, timedelta) or lease <= timedelta(0):
         raise ValueError("Lease must be positive")
     with Session(engine) as s, s.begin():
-        scheduled = schedule(s, limit=batch_size, scope=scope)
+        scheduled = schedule(s, limit=batch_size, scope=scope, skip_invalid=scope is not None)
         recovered = recover_expired(s, limit=batch_size, scope=scope)
     with Session(engine) as s:
         query = (

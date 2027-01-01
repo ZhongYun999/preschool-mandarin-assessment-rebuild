@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import timedelta
 from threading import Event
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from audio_helpers import wav_spec
@@ -107,6 +107,47 @@ def test_scope_applies_to_intent_scheduling_claim_and_recovery(db, context, tmp_
         ) - timedelta(seconds=1)
     assert not runtime.run_once()
     assert jobs_for(db, outside)[0].status == "RUNNING" and adapter.calls == 1
+
+
+def test_invalid_intents_do_not_fill_automatic_schedule_batch(
+    db, context, tmp_path, monkeypatch, caplog
+):
+    submission, _ = submitted(db, context, tmp_path, SCOPE)
+    invalid_ids = [UUID(int=1), UUID(int=2)]
+    with Session(db) as session, session.begin():
+        valid = session.scalar(
+            select(EvaluationIntent).where(EvaluationIntent.submission_id == submission)
+        )
+        for index, identity in enumerate(invalid_ids, start=1):
+            session.add(
+                EvaluationIntent(
+                    intent_id=identity,
+                    submission_id=submission,
+                    paper_entry_id=valid.paper_entry_id,
+                    requirement_index=index,
+                )
+            )
+
+    monkeypatch.setattr(background, "BATCH_SIZE", 2)
+    adapter = FakeAdapter()
+    runtime = generic_runtime(db, adapter)
+    assert runtime.run_once()
+    assert jobs_for(db, submission)[0].status == "READY"
+    assert adapter.calls == 1
+    assert not runtime.run_once()
+
+    later_submission, _ = submitted(db, context, tmp_path, SCOPE)
+    assert runtime.run_once()
+    assert jobs_for(db, later_submission)[0].status == "READY"
+    assert not runtime.run_once() and adapter.calls == 2
+    with Session(db) as session:
+        assert session.scalar(select(func.count()).select_from(EvaluationJob)) == 2
+        assert session.scalar(select(func.count()).select_from(RawEvaluation)) == 2
+        assert session.scalars(
+            select(EvaluationIntent.scheduled_at).where(EvaluationIntent.intent_id.in_(invalid_ids))
+        ).all() == [None, None]
+    assert all(f"intent={identity}" in caplog.text for identity in invalid_ids)
+    assert "does not match its frozen plan" in caplog.text
 
 
 def test_restarts_use_dispatch_boundary_and_explicit_unknown_retry(db, context, tmp_path):
