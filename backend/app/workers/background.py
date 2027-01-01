@@ -18,6 +18,7 @@ from app.database import create_database_engine
 from app.evaluation import (
     asr_contract,
     iflytek_ise,
+    qa_acoustic_contract,
     qa_formal_text_contract,
     speaking_acoustic,
     speaking_qwen_contract,
@@ -27,6 +28,7 @@ from app.evaluation import (
 )
 from app.evaluation.dashscope_asr import DashScopeASR
 from app.evaluation.models import EvaluationJob
+from app.evaluation.qa_acoustic import QaAcoustic
 from app.evaluation.qa_text_providers import DynamicQAText
 from app.evaluation.speaking_asr_models import SpeakingFormalASROperation
 from app.evaluation.speaking_qwen_adapter import SpeakingQwenASR
@@ -176,6 +178,9 @@ def build_evaluation_worker(engine) -> EvaluationWorker:
         {
             (asr_contract.SOURCE, asr_contract.VERSION): DashScopeASR(recordings, derived, tools),
             (qa_formal_text_contract.SOURCE, qa_formal_text_contract.VERSION): DynamicQAText(),
+            (qa_acoustic_contract.SOURCE, qa_acoustic_contract.VERSION): QaAcoustic(
+                recordings, derived, tools
+            ),
             (iflytek_ise.SOURCE, iflytek_ise.VERSION): iflytek_ise.IseRepetition(
                 recordings, derived, tools
             ),
