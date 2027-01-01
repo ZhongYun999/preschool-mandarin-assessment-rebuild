@@ -5,6 +5,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from app.evaluation import qa_acoustic_contract
 from app.evaluation.asr_contract import SOURCE as QWEN_ASR_SOURCE
 from app.evaluation.asr_contract import VERSION as QWEN_ASR_VERSION
 from app.evaluation.asr_contract import recognition_result as qwen_asr_recognition_result
@@ -331,11 +332,21 @@ QA_FORMAL_TEXT_CONTRACT = EvaluationContract(
     accepts_no_text=False,
 )
 
+QA_ACOUSTIC_CONTRACT = EvaluationContract(
+    qa_acoustic_contract.SOURCE,
+    qa_acoustic_contract.VERSION,
+    frozenset({"qa"}),
+    qa_acoustic_contract.valid_parameters,
+    qa_acoustic_contract.review_recommendation,
+)
+
+
 PRODUCTION_REGISTRY = Registry(
     contracts=[
         QWEN_ASR_CONTRACT,
         ISE_REPETITION_CONTRACT,
         QA_FORMAL_TEXT_CONTRACT,
+        QA_ACOUSTIC_CONTRACT,
         SPEAKING_QWEN_ASR_CONTRACT,
         *SPEAKING_TEXT_CONTRACTS,
         EvaluationContract(

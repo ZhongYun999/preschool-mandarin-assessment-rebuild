@@ -110,7 +110,13 @@ def make_registry(requirements, allow_no_text=False, version2=False):
 @pytest.fixture
 def dependency_flow(db, bank, client, tmp_path):
     def create(
-        *, no_text=False, allow_no_text=False, close=True, requirements=None, version2=False
+        *,
+        no_text=False,
+        allow_no_text=False,
+        close=True,
+        requirements=None,
+        version2=False,
+        schedule_jobs=True,
     ):
         if requirements is None:
             llm = {**LLM, "version": "2"} if allow_no_text else LLM
@@ -187,8 +193,9 @@ def dependency_flow(db, bank, client, tmp_path):
                 ).status_code
                 == 200
             )
-        with Session(db) as s, s.begin():
-            assert schedule(s) == len(requirements)
+        if schedule_jobs:
+            with Session(db) as s, s.begin():
+                assert schedule(s) == len(requirements)
         with Session(db) as s:
             f["jobs"] = {
                 j.requirement["source"]: j.job_id for j in s.scalars(select(EvaluationJob))

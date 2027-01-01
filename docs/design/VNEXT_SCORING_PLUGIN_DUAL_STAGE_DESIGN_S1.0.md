@@ -181,6 +181,12 @@ else:
 - 基础分为原始总分除以 20，再用 `Decimal` 和 `ROUND_HALF_UP` 保留两位小数。有效主动重听身份沿用 §10.2 的校验规则。第一次免费，从第二次开始每次扣 0.50 分，实际扣分以基础分为上限。自动分为基础分减实际扣分。
 - 自动结果保存 `score`、`ise_total_score`、`base_score`、`replay_count`、`excess_replay_count` 和 `replay_deduction`。ISE 的其他维度、XML 和发音明细留在原始评价。教师覆盖沿用 §10.2 的 0～5 有限 JSON 数值合同，采用分直接供整卷汇总。
 
-SCORING-01A 已实现整卷算法，SCORING-01B1／01B2 已实现 Instruction 和 Repetition 的自动评分与教师覆盖纯函数。现有 `iflytek-ise/1` 只支持 `read_sentence`。正式样卷同时有短词语和句子，生产插件注册前仍需支持 `read_word`，按冻结跟读目标选择评价类别并将其纳入冻结的 EvaluationPlan。
+### 10.4 QA 问答题
+
+- 自动评分要求 `dashscope-qwen3-asr/1`、`qa-text-evaluation/1` 和 `local-qa-acoustic/1` 各一条。文本评价依赖 ASR，本地声学独立读取冻结的回答录音。ASR 须为非空 `TEXT`。无可用转写、文本证据不足、必要评价缺失或合同不合法时，不产生自动分。
+- 语法、语义、语用、完整性直接使用正式文本合同的四项档位，合计最高 4 分。语音清晰流畅度最高 1 分：活动音频少于 0.35 秒时取 0.25；否则从 1 分起，活动比例低于 0.25、平均活动音量低于 -42 dBFS 或高于 -6 dBFS、内部至少 4 个长低能量间隔，每满足一项扣 0.25，最低 0.25。语音档位只使用声学指标。
+- 五维用 `Decimal` 精确加总，输出 `score` 和 `dimensions`。总分无需额外归一化，QA 无重听或求助扣分。覆盖分使用 §10.2 的合同，原自动结果保留。复核沿用文本来源建议、声学来源建议及教师抽样。
+
+SCORING-01A 已实现整卷算法，SCORING-01B1～01B3 已实现 Instruction、Repetition 和 QA 的自动评分与教师覆盖纯函数，QA 本地声学已接入通用后台评价 Worker。现有 `iflytek-ise/1` 只支持 `read_sentence`。正式样卷同时有短词语和句子，生产插件注册前仍需支持 `read_word`，按冻结跟读目标选择评价类别并将其纳入冻结的 EvaluationPlan。
 
 其余题型评分及评测需求、生产插件注册、发布预检、初始结算及教师复核接入待完成。接入时需传入冻结学段和采用分，并核对教师评分 API 对单题解释字段的安全投影。

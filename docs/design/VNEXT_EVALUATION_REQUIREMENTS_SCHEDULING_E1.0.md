@@ -58,6 +58,8 @@ class ContentScoringV1:
 6. 教师复核某题的系统转换分时，只形成覆盖记录和新的有效单题分；仅再次运行同版 `score_paper()`。不重新发出 LLM、ASR、ISE 或 `score_task()` 请求。
 7. 对儿童和一般正式结果页面只展示数据库已固化的最终结果；中途未完成或失败时只显示“成绩生成中／成绩暂不可用”，内部诊断可显示 N/A 与原因。
 
+`local-qa-acoustic/1` 已由通用后台 Worker 消费。它只依赖冻结的 QA 回答录音，可以与 ASR 独立调度。后续 `trial_2026` 正式插件的 QA 需求为 `dashscope-qwen3-asr/1`、依赖该 ASR 的 `qa-text-evaluation/1` 和独立的 `local-qa-acoustic/1`。
+
 ## 6. ISE 对开放题的特殊要求
 
 保留开放题 ISE 适配能力 **不意味着** 已批准“用儿童 ASR 转写作为 ISE 参考文本”的所有场景。必须为将来真正使用 ISE 的插件单独明确：

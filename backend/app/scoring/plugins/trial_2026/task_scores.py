@@ -3,6 +3,8 @@
 from collections.abc import Mapping, Sequence
 from decimal import ROUND_HALF_UP, Context, Decimal, localcontext
 
+from app.evaluation import asr_contract, qa_acoustic_contract, qa_formal_text_contract
+
 _CHOICES = ("A", "B", "C")
 
 
@@ -125,4 +127,67 @@ def apply_repetition_override(
     """接受教师给出的最终采用分，保留原自动结果。"""
     if task_context.get("task_type") != "repetition":
         raise ValueError("task_type 须为 repetition")
+    return _override_score(override_value)
+
+
+def score_qa(
+    task_context: Mapping[str, object],
+    raw_evaluations: Sequence[Mapping[str, object]],
+    _submission_facts: Mapping[str, object],
+) -> dict[str, object]:
+    """Fuse formal QA text bands and a locally measured energy-based speech band."""
+    if task_context.get("task_type") != "qa":
+        raise ValueError("task_type 须为 qa")
+    asr = (asr_contract.SOURCE, asr_contract.VERSION)
+    text = (qa_formal_text_contract.SOURCE, qa_formal_text_contract.VERSION)
+    acoustic = (qa_acoustic_contract.SOURCE, qa_acoustic_contract.VERSION)
+    required = (asr, text, acoustic)
+    if not isinstance(raw_evaluations, Sequence) or len(raw_evaluations) != len(required):
+        raise ValueError("QA 须提供三条必要原始评价")
+    payloads = {}
+    for evaluation in raw_evaluations:
+        requirement = evaluation.get("requirement") if isinstance(evaluation, Mapping) else None
+        source = (
+            (requirement.get("source"), requirement.get("version"))
+            if isinstance(requirement, Mapping)
+            else None
+        )
+        payload = evaluation.get("payload") if isinstance(evaluation, Mapping) else None
+        if source not in required or source in payloads or not isinstance(payload, dict):
+            raise ValueError("QA 原始评价来源、版本或载荷不合法，或来源重复")
+        payloads[source] = payload
+
+    recognition = payloads[asr]
+    asr_text = recognition.get("text")
+    if recognition.get("status") != "TEXT" or not isinstance(asr_text, str) or not asr_text.strip():
+        raise ValueError("QA 评分需要有效 ASR TEXT")
+    text_payload = payloads[text]
+    bands = text_payload.get("evaluation")
+    if text_payload.get("contract") != {"source": text[0], "version": text[1]} or not (
+        qa_formal_text_contract.valid_result(bands)
+    ):
+        raise ValueError("QA 文本评价未成功或档位不合法")
+    acoustic_payload = payloads[acoustic]
+    if not qa_acoustic_contract.valid_payload(acoustic_payload):
+        raise ValueError("QA 声学评价未成功或指标不合法")
+
+    short, count = qa_acoustic_contract.diagnostic_conditions(acoustic_payload["metrics"])
+    quarters = 1 if short else 4 - count
+    dimensions = {
+        "speech_clarity_fluency_score": quarters / 4,
+        **{key: bands[key] for key in qa_formal_text_contract.BANDS},
+    }
+    with localcontext(Context(prec=28)):
+        score = sum(Decimal(str(value)) for value in dimensions.values())
+    return {"score": float(score), "dimensions": dimensions}
+
+
+def apply_qa_override(
+    task_context: Mapping[str, object],
+    _automatic: Mapping[str, object],
+    override_value: object,
+) -> dict[str, int | float]:
+    """Return the teacher's adopted QA score."""
+    if task_context.get("task_type") != "qa":
+        raise ValueError("task_type 须为 qa")
     return _override_score(override_value)
