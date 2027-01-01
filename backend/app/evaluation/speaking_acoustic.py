@@ -266,10 +266,10 @@ class AcousticAdapter:
             return False
 
 
-def prepare_adapter(engine, job_id, original_store, derived_store, tools):
+def prepare_adapter(engine, job_id, original_store, derived_store, tools, *, scope=None):
     """Read immutable identities under lock; prepare actual bytes outside the transaction."""
     with Session(engine) as session, session.begin():
-        context = _lock_job_context(session, job_id)
+        context = _lock_job_context(session, job_id, scope=scope)
         if context is None:
             return None
         job, submission, current = context
@@ -331,13 +331,15 @@ def prepare_adapter(engine, job_id, original_store, derived_store, tools):
     )
 
 
-def run_job(engine, job_id, *, original_store, derived_store, tools, lease=timedelta(minutes=5)):
+def run_job(
+    engine, job_id, *, original_store, derived_store, tools, lease=timedelta(minutes=5), scope=None
+):
     """Run a declared job; preparation failures remain technical, never a zero score."""
     try:
-        adapter = prepare_adapter(engine, job_id, original_store, derived_store, tools)
+        adapter = prepare_adapter(engine, job_id, original_store, derived_store, tools, scope=scope)
     except AudioError as exc:
         with Session(engine) as session, session.begin():
-            context = _lock_job_context(session, job_id)
+            context = _lock_job_context(session, job_id, scope=scope)
             if context and context[2] and context[0].status == "WAITING":
                 context[0].error_code = exc.code
         return False
@@ -351,5 +353,6 @@ def run_job(engine, job_id, *, original_store, derived_store, tools, lease=timed
         lease=lease,
         recording_store=original_store,
         derived_recording_store=derived_store,
+        scope=scope,
     )
     return execute_claim(engine, claim) if claim else False

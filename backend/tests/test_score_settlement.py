@@ -41,7 +41,7 @@ class ScorePlugin(TestPlugin):
         return {"total": sum(item["score"]["score"] for item in task_scores)}
 
 
-def prepare(db, two_tasks, tmp_path, policy):
+def prepare(db, two_tasks, tmp_path, policy, *, scope=None):
     plugin = ScorePlugin()
     registry = Registry([plugin])
     with Session(db) as s, s.begin():
@@ -49,8 +49,8 @@ def prepare(db, two_tasks, tmp_path, policy):
         owner = create_session(
             s,
             paper_id=paper_id,
-            scope=str(uuid4()),
-            create_request_id="create",
+            scope=scope or str(uuid4()),
+            create_request_id=str(uuid4()),
             review_policy=policy,
             store=AudioStore(tmp_path),
             registry=registry,

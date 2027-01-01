@@ -1,6 +1,7 @@
 """Explicit coordinator for formal, independently recoverable Speaking ASR calls."""
 
 import hashlib
+import logging
 import re
 from datetime import timedelta
 from uuid import UUID, uuid4
@@ -31,17 +32,21 @@ from app.evaluation.worker import (
     KnownFailure,
     _lock_job_context,
     _skip,
+    in_session_scope,
 )
 from app.media.audio_inspection import AudioError
 from app.media.audio_normalization import AudioSpec, prepare_audio
 from app.papers.paper import EvaluationPlan, PaperEntry
+from app.sessions.assessment_session import AssessmentSession
 from app.taskbank.models import TaskRevision
 
+LOG = logging.getLogger(__name__)
 
-def prepare(engine, job_id, original_store, derived_store, tools):
+
+def prepare(engine, job_id, original_store, derived_store, tools, *, scope=None):
     """Prepare actual audio outside a DB transaction and freeze it before any dispatch."""
     with Session(engine) as session, session.begin():
-        context = _lock_job_context(session, job_id)
+        context = _lock_job_context(session, job_id, scope=scope)
         if context is None:
             return False
         job, submission, current = context
@@ -105,7 +110,7 @@ def prepare(engine, job_id, original_store, derived_store, tools):
         raise InputIdentityConflict("Invalid prepared audio identity")
 
     with Session(engine) as session, session.begin():
-        context = _lock_job_context(session, job_id)
+        context = _lock_job_context(session, job_id, scope=scope)
         if context is None:
             return False
         job, submission, current = context
@@ -163,11 +168,11 @@ def prepare(engine, job_id, original_store, derived_store, tools):
         return True
 
 
-def claim(engine, job_id, *, lease):
+def claim(engine, job_id, *, lease, scope=None):
     if not isinstance(lease, timedelta) or lease <= timedelta(0):
         raise ValueError("Lease must be positive")
     with Session(engine) as session, session.begin():
-        context = _lock_job_context(session, job_id)
+        context = _lock_job_context(session, job_id, scope=scope)
         if context is None:
             return None
         job, _, current = context
@@ -363,7 +368,7 @@ def _finish_operation(
         return True
 
 
-def recover_expired(session, *, job_id=None):
+def recover_expired(session, *, job_id=None, scope=None, limit=None):
     query = (
         select(SpeakingFormalASROperation.operation_id, SpeakingFormalASROperation.job_id)
         .where(
@@ -374,10 +379,15 @@ def recover_expired(session, *, job_id=None):
     )
     if job_id is not None:
         query = query.where(SpeakingFormalASROperation.job_id == job_id)
+    if scope is not None:
+        query = in_session_scope(
+            query, SpeakingFormalASROperation.submission_id, scope
+        ).with_for_update(of=AssessmentSession, skip_locked=True)
+    query = query.limit(limit)
     identities = session.execute(query).all()
     count = 0
     for operation_id, owner_job_id in identities:
-        context = _lock_job_context(session, owner_job_id)
+        context = _lock_job_context(session, owner_job_id, scope=scope)
         if context is None:
             continue
         job, _, current = context
@@ -413,6 +423,13 @@ def recover_expired(session, *, job_id=None):
                 _skip(job)
         elif status == "UNKNOWN" and job.status in ("WAITING", "FAILED", "INVALID"):
             job.status, job.error_code = "UNKNOWN", op.error_code
+        if scope is not None:
+            LOG.info(
+                "Speaking ASR lease job=%s operation=%s status=%s",
+                job.job_id,
+                operation_id,
+                status,
+            )
     return count
 
 
@@ -439,9 +456,9 @@ def authorize_retry(session, operation_id, *, accept_unknown=False):
         job.status, job.error_code = "WAITING", None
 
 
-def aggregate(engine, job_id):
+def aggregate(engine, job_id, *, scope=None):
     with Session(engine) as session, session.begin():
-        context = _lock_job_context(session, job_id)
+        context = _lock_job_context(session, job_id, scope=scope)
         if context is None:
             return False
         job, submission, current = context
@@ -535,23 +552,34 @@ def aggregate(engine, job_id):
         return True
 
 
-def run_job(engine, job_id, *, original_store, derived_store, tools, provider, lease):
+def run_job(
+    engine,
+    job_id,
+    *,
+    original_store,
+    derived_store,
+    tools,
+    provider,
+    lease,
+    scope=None,
+    should_stop=None,
+):
     """Execute only this explicit job; failed/unknown segments are never auto-retried."""
     with Session(engine) as session, session.begin():
-        recover_expired(session, job_id=job_id)
+        recover_expired(session, job_id=job_id, scope=scope)
     try:
-        if not prepare(engine, job_id, original_store, derived_store, tools):
+        if not prepare(engine, job_id, original_store, derived_store, tools, scope=scope):
             return False
     except (KnownFailure, AudioError) as exc:
         with Session(engine) as session, session.begin():
-            context = _lock_job_context(session, job_id)
+            context = _lock_job_context(session, job_id, scope=scope)
             if context is not None and context[2] and context[0].status == "WAITING":
                 context[0].error_code = exc.code
         return False
-    while True:
-        work = claim(engine, job_id, lease=lease)
+    while should_stop is None or not should_stop():
+        work = claim(engine, job_id, lease=lease, scope=scope)
         if work is None:
             break
         if not execute(engine, *work, original_store, derived_store, provider):
             break
-    return aggregate(engine, job_id)
+    return aggregate(engine, job_id, scope=scope)

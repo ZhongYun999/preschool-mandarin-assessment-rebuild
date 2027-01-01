@@ -105,9 +105,22 @@ PR 工作流始终运行文档检查及稳定的 `PR result` 汇总检查。纯 
 
 教师管理接口 `GET /teacher/papers/{paper_id}/audio` 查询任务和诊断，`POST /teacher/papers/{paper_id}/audio/prepare` 返回等待独立 Worker 扫描的提示；202 不表示已扫描、已开始生成或已立即排队。`POST /teacher/papers/{paper_id}/audio/{audio_id}/retry` 授权重试，`GET /teacher/papers/{paper_id}/audio/{audio_id}/content` 校验后试听。这些音频管理接口需要教师或管理员登录。外呼结果不明确时需在重试请求中明确传入 `accept_unknown=true`，因为可能已经产生费用；不存在外部调用恰好一次的保证。已完成音频的文件损坏或丢失会阻止使用，不会自动重合成或覆盖历史资源。
 
-## 评价调度入口
+## 提交后评价与结算 Worker
 
-`app.evaluation.worker.run_once()` 执行一轮有界调度，调用方需提供数据库 engine、评价合同 Registry、适配器映射、租约时长和批次大小，并按部署需要重复调用。当前没有生产评价适配器；空映射不会产生成功评价。已被重做取代且尚未跨过外发边界的作业会标记为 `SKIPPED`；跨过外发边界后的旧调用可能仍产生费用并保留历史结果。外呼结果不明的作业必须显式授权后才可重试。
+从 `backend` 目录分别启动，可按需要启动多个同模式实例。两个命令独立于 FastAPI 和实时作答 Worker 运行。
+
+```text
+python -m app.workers.background evaluation
+python -m app.workers.background settlement
+```
+
+- **评价**按冻结的 `EvaluationPlan` 接收正式提交产生的 `EvaluationIntent`。支持 QA 的 Qwen ASR 与动态文本评价、跟读的讯飞 ISE、Speaking 的 Qwen 分段 ASR、两种文本评价及本地声学评价。分段 ASR 与声学评价各有扫描入口。已被重做取代且尚未外发的作业标为 `SKIPPED`，已外发的旧结果只留在历史提交。过期未外发的执行可恢复，外发结果不明时保留 `UNKNOWN`，由既有显式重试机制处理。
+- **结算**扫描已经关闭输入的场次，使用已保存的证据、单题分及复核事实推进评分和固化。等待评价或复核时保持 `INPUT_CLOSED`，已锁定的场次留到后续扫描。教师最后一次有效复核也可在复核事务中触发固化。已固化的结果不会在重启后重算。
+- 两种模式均仅自动处理 `teacher-management` 场次。空闲等待 2 秒，遇到暂时的数据库连接故障等待 5 秒。Ctrl+C 或 SIGTERM 结束当前操作后停止领取，重启从数据库事实继续。既有显式和单轮入口仍可用于受控操作。
+- 所有实例使用相同的 `DATABASE_URL`。评价实例还需要相同的 `RECORDING_ROOT` 与派生音频目录。设置 `EVALUATION_DERIVED_AUDIO_ROOT` 可指定私有派生目录，默认是录音目录下的 `evaluation-derived`。音频准备使用冻结合同匹配的 FFmpeg 和 FFprobe。
+- 按需要设置私有凭据。Qwen ASR 和 Speaking 文本用 `DASHSCOPE_API_KEY`，Speaking DeepSeek 文本用 `DEEPSEEK_API_KEY`，跟读 ISE 用 `IFLYTEK_ISE_APP_ID`、`IFLYTEK_ISE_API_KEY` 和 `IFLYTEK_ISE_API_SECRET`。QA 文本评价读取教师端全局 LLM 配置及其凭据，使用相同的 `VNEXT_LLM_PROVIDER_ENCRYPTION_KEY`。启动评价模式后，冻结计划中的付费来源可发起真实调用。
+
+当前生产 Registry 尚无完整注册的评分插件。`trial_2026` 已提供整卷聚合算法，完整评分插件继续由评分专项接入。上述来源只处理已冻结的评价需求。Dialogue 独立评价、QA 声学评价和开放题 ISE 仍缺少生产评价合同。
 
 ## 实时作答 Worker
 
@@ -129,17 +142,15 @@ Speaking 主动求助使用 `POST /assessment/sessions/{session_id}/tasks/{task_
 
 Speaking 主动重播使用公共 Playback 的 `USER_REPLAY` 和稳定 `request_id`，无需客户端指定音频：服务端选择本 Attempt 最近成功交付的引导；没有引导时选择发布的初始题音。失败后可使用 `TECHNICAL_RETRY` 的 `retry_of_id` 指向原始重播并复用其音频。Session 状态提供当前目标、可用性、活动重播及从完整交付事实推导的 `replay_count`；首次交付、失败及技术重试不会单独增加计数。
 
-Speaking 的最低累计录音时长是数据库中的当前运行政策，初始未配置。管理员可通过 `PUT /teacher/assessment/speaking-policy` 设置正数 `minimum_duration_seconds`，通过同一路径的 GET 查询；施测 Session 凭据不能修改该政策。政策变更立即影响未提交 Attempt，不改变已接受的 Submission。Session 状态返回当前门槛、累计时长、资格及原因；符合条件只开放 `FINISH_SPEAKING`，不会自动提交。儿童显式调用 `POST /assessment/sessions/{session_id}/tasks/{task_id}/submissions/speaking`，传入 `attempt_id` 和稳定 `finish_request_id`；成功后重传相同身份可恢复 Submission。`speaking-input-v1` 清单固定有序录音及 ASR 身份、已交付求助、有效重播、实际政策值和版本；评分适配器须消费该清单，正式 Speaking 评价适配器仍待后续实现。
+Speaking 的最低累计录音时长是数据库中的当前运行政策，初始未配置。管理员可通过 `PUT /teacher/assessment/speaking-policy` 设置正数 `minimum_duration_seconds`，通过同一路径的 GET 查询；施测 Session 凭据不能修改该政策。政策变更立即影响未提交 Attempt，不改变已接受的 Submission。Session 状态返回当前门槛、累计时长、资格及原因；符合条件只开放 `FINISH_SPEAKING`，不会自动提交。儿童显式调用 `POST /assessment/sessions/{session_id}/tasks/{task_id}/submissions/speaking`，传入 `attempt_id` 和稳定 `finish_request_id`；成功后重传相同身份可恢复 Submission。`speaking-input-v1` 清单固定有序录音及 ASR 身份、已交付求助、有效重播、实际政策值和版本，供正式评价及评分消费。
 
-Speaking 正式评价 Worker 独立核验 `speaking-input-v1`，将完整有序来源及其 `speaking-source-v1` SHA-256 固定在 Job/RawEvaluation 的 `input_refs.speaking_source`，与适配器消费引用和 payload 一并参与指纹。未来 Speaking `EvaluationContract` 必须提供 `speaking_consumption_validator(source, consumption, requirement, upstream, payload)`，并在 `InputSnapshot.refs.speaking_consumption` 声明实际输入；回调须校验来源归属、消费与上游身份及可用的 payload，审计已保存证据时 `payload` 为 `None`，仍须校验引用。可用 `segment_ids` 声明片段子集，`derived_recordings` 声明包含 `storage_ref`、`sha256`、`media_type` 的派生音频；Worker 在领取及外呼前核验音频字节。不同根目录可通过 `recording_store` 和 `derived_recording_store` 显式注入。完整来源锚定不要求每个评价源消费所有片段；具体粒度、派生规则及正式 Speaking 评价合同尚未确定。
+Speaking 正式评价 Worker 独立核验 `speaking-input-v1`，将完整有序来源及其 `speaking-source-v1` SHA-256 固定在 Job/RawEvaluation 的 `input_refs.speaking_source`，与适配器消费引用和 payload 一并参与指纹。未来 Speaking `EvaluationContract` 必须提供 `speaking_consumption_validator(source, consumption, requirement, upstream, payload)`，并在 `InputSnapshot.refs.speaking_consumption` 声明实际输入；回调须校验来源归属、消费与上游身份及可用的 payload，审计已保存证据时 `payload` 为 `None`，仍须校验引用。可用 `segment_ids` 声明片段子集，`derived_recordings` 声明包含 `storage_ref`、`sha256`、`media_type` 的派生音频；Worker 在领取及外呼前核验音频字节。不同根目录可通过 `recording_store` 和 `derived_recording_store` 显式注入。各来源按已注册的 Speaking 评价合同确定消费粒度及派生规则。
 
 ## 结算扫描入口
 
 `app.scoring.worker.run_settlement_once(engine, registry=registry, batch_size=100)` 推进数据库中有 `SettlementIntent` 和 `CloseManifest` 且状态为 `INPUT_CLOSED` 的 Session。`batch_size` 是单次查询的分页大小：每轮依次遍历符合条件的场次，逐场使用独立的 `READ COMMITTED` 事务；等待中的场次不会永久占住分页，已锁定场次留待下一轮。返回值包含 `completed`、`pending`、`skipped_locked` 和 `failures`；调用方须检查失败项。失败项包括 Session 身份、异常类型和代码位置，不包含可能敏感的异常内容。历史复核策略不能解释时，`pending` 中提供策略诊断，其他场次仍继续处理。
 
-调用方按需要重复执行评价 Worker 和结算扫描：评价 Worker 根据冻结 `EvaluationPlan` 调度必要来源并持久化 `RawEvaluation`；结算 Worker 不调用外部评价服务，而是使用已保存的证据、单题分及复核事实，推进自动评分和正式固化。必要评价或复核未完成时仍为 `INPUT_CLOSED`；`COMPLETED` 表示正式结果已固化。教师最后一次有效复核也可在复核事务中触发固化。重启后可重新调用扫描入口，已完成结果不会被重算。
-
-当前生产 Registry 尚无正式评分插件，也没有正式评价适配器；本轮验证使用受控测试插件和适配器，仅证明受控环境中的业务闭环，不代表生产上线验收。此入口是供调用方执行的一轮扫描，不包含常驻进程或生产定时任务。
+`app.evaluation.worker.run_once()` 保留单轮评价入口，调用方提供数据库 engine、Registry、适配器映射、租约和批次大小。持续运行使用上文的两个独立命令。
 
 ### 教师复核凭据
 
@@ -176,13 +187,13 @@ Speaking 正式评价 Worker 独立核验 `speaking-input-v1`，将完整有序�
 
 跟读题使用 `POST /tasks/{task_id}/submissions/repetition`，问答题使用 `POST /tasks/{task_id}/submissions/qa`；两者均接受 `attempt_id`、`recording_id`、稳定 `submit_request_id`，验证各自题型、当前 Attempt、播放事实和录音文件后正式提交。播放和录音互斥；提交后可继续下一题，无须等待评价或转写。封卷后不接受新的作答或提交；已接受的相同提交请求仍可幂等重传。Session 查询及录音查询可恢复服务端权威状态。
 
-录音默认保存在私有 `uploads/recordings`，可通过 `RECORDING_ROOT` 指向受操作系统权限保护的私有持久目录，所有服务和评价 Worker 必须访问同一目录；不可公开静态托管。文件按内容摘要不可覆盖保存，数据库只记录引用及摘要；保存成功但数据库事务失败时可能留下未引用文件，当前没有自动清理。必要评价适配器根据 Submission 的录音身份核对所属 Attempt、读取并校验私有录音，再使用冻结题目版本和评价合同；未声明的评价来源不会调度。本轮不包含真实 ISE 适配器或生产媒体兼容性验收。
+录音默认保存在私有 `uploads/recordings`，可通过 `RECORDING_ROOT` 指向受操作系统权限保护的私有持久目录，所有服务和评价 Worker 必须访问同一目录；不可公开静态托管。文件按内容摘要不可覆盖保存，数据库只记录引用及摘要；保存成功但数据库事务失败时可能留下未引用文件，当前没有自动清理。必要评价适配器根据 Submission 的录音身份核对所属 Attempt、读取并校验私有录音，再使用冻结题目版本和评价合同；未声明的评价来源不会调度。本次持续运行接入使用模拟供应商，生产媒体兼容性仍需实测。
 
 问答题的 ASR、文本评价和声学评价各自遵循试卷冻结的需求，不因题型自动启用 ISE。评价需求可通过 `depends_on: {"requirement_index": 2, "source": "<asr-source>", "version": "<asr-version>"}` 显式引用同一计划中的一项 ASR 需求；索引只是示例，发布预检会校验索引及来源版本，且该上游必须是独立的识别合同。未声明依赖的来源仍可独立运行。
 
 识别合同的 `recognition_result` 必须是确定性的纯解析函数，将实际原始结果解析为 `{"status":"TEXT","text":"..."}` 或 `{"status":"NO_TEXT","text":null}`；下游合同以 `accepts_no_text` 明确声明是否接受后者。未就绪的上游及不接受的无可信文本使下游保持等待，不生成虚构文本或零分。Worker 在领取下游时校验同一 Submission、冻结题目与录音身份，将上游 Job、RawEvaluation、合同版本和输入指纹写入输入引用，并把识别状态和文本纳入输入指纹；适配器分别通过 `InputSnapshot.refs["asr"]` 和 `InputSnapshot.payload["asr"]` 读取上游身份与识别状态。重试不得更换已冻结输入；身份冲突会拒绝领取并在等待作业中记录 `INPUT_IDENTITY_CONFLICT` 诊断。
 
-ASR 适配器可用 `recording_input()` 取得所属录音身份、摘要、存储引用及声明的媒体类型，并在事务外读取、校验实际文件。媒体类型声明不代表编码、采样率或声道已通过验证；真实供应商适配器须按其合同验证。已提供 Qwen3-ASR-Flash 适配器，但尚未接入正式 LLM 适配器或常驻调度服务；受控测试音频不能代表生产兼容性。该依赖能力仅处理显式声明的识别上游，不是通用工作流引擎。
+ASR 适配器可用 `recording_input()` 取得所属录音身份、摘要、存储引用及声明的媒体类型，并在事务外读取、校验实际文件。媒体类型声明不代表编码、采样率或声道已通过验证；真实供应商适配器须按其合同验证。正式评价 Worker 已装配 Qwen3-ASR-Flash 和 QA 文本适配器，受控测试音频不能代表生产兼容性。该依赖能力仅处理显式声明的识别上游，不是通用工作流引擎。
 
 ### 录音技术检查与按需转换
 
@@ -190,12 +201,12 @@ ASR 适配器可用 `recording_input()` 取得所属录音身份、摘要、存�
 
 `AudioTools(ffmpeg=..., ffprobe=..., timeout=..., max_input_bytes=..., max_decoded_bytes=...)` 由服务端可信配置构造；默认从 PATH 查找 `ffmpeg` 和 `ffprobe`，默认超时 60 秒、输入及解码输出技术预算各 1 GiB，部署可调整这些技术预算。工具版本可通过 `tools.version()` 和 `tools.version(probe=True)` 获取；必须与冻结规格一致，升级工具应发布新处理版本并保留旧版本执行环境。调用方自行提供受保护的独立 `RecordingStore` 派生目录，所有相关 Worker 必须能访问相同的原始和派生目录；禁止公开托管。派生副本以内容摘要寻址，另以原始摘要、目标规格和工具版本索引；复用时重新校验摘要及解码结果。原始录音不会被覆盖或删除，也没有自动清理。
 
-检测以私有录音字节而非声明 MIME 或扩展名为准，使用 FFprobe 检查真实容器和音频流，再通过 FFmpeg 完整解码验证；报告已解码采样时长，并单独保留容器报告的时长（若可得）。当前目标转换支持调用方指定采样率及声道的 WAV PCM S16LE／S24LE；匹配且解码有效时直接复用原始文件。FFmpeg 通过仅允许 `pipe` 输入的子进程接收私有副本，不允许音频引用网络资源。需要随机访问的部分容器可能无法经管道处理，会返回技术失败；客户端声明、人工构造的 WAV/MP3 和本地 FFmpeg 测试不能证明真实设备及供应商兼容性。尚未接入正式 ISE 或 LLM 适配器。
+检测以私有录音字节而非声明 MIME 或扩展名为准，使用 FFprobe 检查真实容器和音频流，再通过 FFmpeg 完整解码验证；报告已解码采样时长，并单独保留容器报告的时长（若可得）。当前目标转换支持调用方指定采样率及声道的 WAV PCM S16LE／S24LE；匹配且解码有效时直接复用原始文件。FFmpeg 通过仅允许 `pipe` 输入的子进程接收私有副本，不允许音频引用网络资源。需要随机访问的部分容器可能无法经管道处理，会返回技术失败；客户端声明、人工构造的 WAV/MP3 和本地 FFmpeg 测试不能证明真实设备及供应商兼容性。
 
 
 ### Qwen3-ASR-Flash
 
-已注册 `dashscope-qwen3-asr` / `1` 的 QA 识别合同，使用 DashScope SDK 同步多模态接口；生产 Registry 尚无正式评分插件，不会因此自动产生 ASR、LLM 或 ISE 作业。调用者仅对冻结计划中明确声明的来源构造 `DashScopeASR(original_store, derived_store, tools)` 并传入 Worker 的 adapters 映射；不存在全局自动启动的评价 Worker。
+已注册 `dashscope-qwen3-asr` / `1` 的 QA 识别合同，使用 DashScope SDK 同步多模态接口。正式评价 Worker 仅对冻结计划明确声明的识别来源调用该适配器。
 
 合同 `parameters` 必须完整冻结 `model`（`qwen3-asr-flash`）、`region`（`cn-beijing`、`ap-southeast-1` 或 `us-east-1`）、可信 `workspace`、布尔值 `enable_itn`、可空的 `language` 和 `audio_spec`。`audio_spec` 指定 WAV PCM S16LE、16000 Hz、单声道及处理版本、FFmpeg/FFprobe 版本。区域和工作空间确定对应阿里云专属服务地址；API Key 只从私有环境变量 `DASHSCOPE_API_KEY` 读取，不进入作业输入。录音存储和派生存储需由服务端以私有目录配置。
 
@@ -203,7 +214,7 @@ ASR 适配器可用 `recording_input()` 取得所属录音身份、摘要、存�
 
 认证、权限、配额、请求不合法及音频技术错误记录为 `FAILED`；网络中断、超时和无法确定结果的供应商错误记录为 `UNKNOWN`。SDK 关闭自动重试；UNKNOWN 须通过既有显式确认恢复机制处理。Worker 租约需覆盖音频准备与供应商请求超时，否则可能因租约过期保守记为 UNKNOWN。成功结果和正式成绩不会因后台重启而重算。
 
-当前未执行真实供应商在线测试。仅在明确授权一次可能收费的调用且配置合法密钥后，可运行 `python -m app.evaluation.asr_smoke --region cn-beijing --workspace <WORKSPACE_ID> --confirm-paid-call`；命令只生成一秒人工静音音频，单次请求，不输出识别全文、密钥或音频。默认测试和 CI 不运行该命令。当前仍无正式 LLM、ISE 或生产评分插件。
+本次持续运行接入未执行真实供应商在线测试。仅在明确授权一次可能收费的调用且配置合法密钥后，可运行 `python -m app.evaluation.asr_smoke --region cn-beijing --workspace <WORKSPACE_ID> --confirm-paid-call`；命令只生成一秒人工静音音频，单次请求，不输出识别全文、密钥或音频。默认测试和 CI 不运行该命令。
 
 参考：[Qwen-ASR API](https://help.aliyun.com/zh/model-studio/qwen-asr-api-reference)、[音频规格](https://help.aliyun.com/zh/model-studio/non-realtime-speech-recognition-user-guide)。
 
@@ -216,7 +227,7 @@ ASR 适配器可用 `recording_input()` 取得所属录音身份、摘要、存�
 
 模型和工作空间、地域、JSON 模式及温度由已发布计划固定，API Key 只从私有环境变量 `DASHSCOPE_API_KEY` 读取。一个领取对应一次外发，SDK 禁用自动重试；明确拒绝为 FAILED，返回内容不符合合同为 INVALID，超时及结果未知为 UNKNOWN。后续复核资格仍由冻结 ReviewPolicy 裁决。Worker 租约需要覆盖供应商请求超时。
 
-当前 Qwen3-ASR 与 Qwen 文本模型均未执行真实在线冒烟测试；测试替身不能证明模型评分质量。只有明确授权一次可能收费的调用并配置合法密钥后，才可执行 `python -m app.evaluation.qa_text_smoke --region cn-beijing --workspace <WORKSPACE_ID> --confirm-paid-call`。该命令只使用人工虚构的题目和回答，不进入普通 pytest 或 CI，不输出 Prompt 或完整回答。正式档位、无可信文本的评价规则和生产评分插件仍待业务确认。
+本次持续运行接入使用测试替身验证流程，模型评分质量仍需实测。只有明确授权一次可能收费的调用并配置合法密钥后，才可执行 `python -m app.evaluation.qa_text_smoke --region cn-beijing --workspace <WORKSPACE_ID> --confirm-paid-call`。该命令只使用人工虚构的题目和回答，不进入普通 pytest 或 CI，不输出 Prompt 或完整回答。正式档位、无可信文本的评价规则和生产评分插件仍待业务确认。
 
 参考：[Qwen Chat API](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions)、[结构化输出](https://help.aliyun.com/zh/model-studio/qwen-structured-output)、[地域](https://help.aliyun.com/zh/model-studio/regions)。
 
