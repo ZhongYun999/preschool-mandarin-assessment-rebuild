@@ -1,0 +1,631 @@
+"""三学段正式试测链路验收，供应商调用全部在网络或 SDK 边界替换。"""
+
+import base64
+import json
+from collections import Counter
+from dataclasses import replace
+from types import SimpleNamespace
+from uuid import UUID, uuid4
+
+import httpx
+import pytest
+import test_qa_http as recording_http
+import websocket
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from test_assessment_http import access, create_body, issue
+from test_dashscope_asr import body as asr_response
+from test_dialogue_text_evaluation import RESULT as DIALOGUE_RESULT
+from test_dialogue_text_evaluation import _provider_response
+from test_dialogue_worker import drain
+from test_iflytek_ise import FakeSocket, response_xml
+from test_qa_acoustic import pcm
+from test_qa_formal_text_contract import RESULT as QA_RESULT
+from test_speaking_submission import finish as finish_speaking
+from test_speaking_submission import policy
+from test_speaking_text_evaluation import RESULT as SPEAKING_RESULT
+from test_taskbank import CONTENT, write
+from test_teacher_api import AUTH
+from test_teacher_papers import AUDIO_CONFIG
+from test_trial_2026_integration import PLUGIN, make_draft
+from test_tts_worker import FINISHED, fake_client
+
+from app.evaluation import dialogue_text_contract, qa_formal_text_contract, speaking_text_contract
+from app.evaluation.models import EvaluationJob, RawEvaluation
+from app.evaluation.provider_config import save
+from app.evaluation.worker import authorize_retry
+from app.media.dashscope_tts import DashScopeSynthesizer
+from app.media.fixed_audio import AudioStore, prepare_audio
+from app.media.recording import Recording
+from app.papers.paper import EvaluationPlan
+from app.scoring.models import AutomaticPaperScore, AutomaticTaskScore, FinalScoreResult
+from app.sessions.close_manifest import CloseManifestEntry
+from app.sessions.submission import EvaluationIntent, Submission
+from app.workers.background import build_evaluation_worker, settlement_once
+from app.workers.interaction import build_worker
+
+pytest_plugins = ("test_trial_2026_integration", "test_dialogue_providers")
+
+# S1.0 §10.1: instruction 2.95, repetition 2.085, QA 3.80, Dialogue 3.00,
+# Speaking 3.75. Middle: replacing 3.75 by 4.50 adds 0.1875 before rounding.
+EXPECTED = {
+    "小班": (2.87, 2.87, "不合格"),
+    "中班": (2.90, 3.09, "合格"),
+    "大班": (3.03, 3.03, "合格"),
+}
+TARGETS = {
+    "小 猫": ("read_word", 85),
+    "我们一起读故事": ("read_sentence", 64),
+    "西瓜": ("read_word", 0),
+}
+VOICE = "再说一个细节。"
+
+
+@pytest.fixture
+def providers(network, deployment, monkeypatch, tmp_path):
+    import dashscope
+
+    calls = SimpleNamespace(http=[], ise=[], tts=[], formal=False, fail_asr=False, late=None)
+    prompts = {
+        "current JSON prompt": ("followup", {"next_question": "它在做什么？", "should_end": False}),
+        "fixture guidance": ("guidance", {"guidance_text": VOICE}),
+        qa_formal_text_contract.PROMPT: (
+            "qa-text",
+            {**QA_RESULT, "pragmatic_score": 0.3, "completeness_score": 0.25},
+        ),
+        speaking_text_contract.PROMPT: (
+            "speaking-text",
+            {
+                **SPEAKING_RESULT,
+                "content_coherence_score": 1.5,
+                "vocabulary_grammar_score": 0.75,
+                "expression_naturalness_score": 0.75,
+                "review_recommended": False,
+                "review_reasons": [],
+            },
+        ),
+        dialogue_text_contract.PROMPT: (
+            "dialogue-text",
+            {
+                **DIALOGUE_RESULT,
+                "participation_interaction_score": 1,
+                "review_recommended": False,
+                "review_reasons": [],
+            },
+        ),
+    }
+
+    def handle(request):
+        data = json.loads(request.content)
+        vendor = "deepseek" if request.url.host == "api.deepseek.com" else "dashscope"
+        data["fixture_host"] = request.url.host
+        if data["model"] == "qwen3-asr-flash":
+            calls.http.append(("formal-asr" if calls.formal else "process-asr", vendor, data))
+            if calls.fail_asr:
+                calls.fail_asr = False
+                return httpx.Response(400, json={"code": "InvalidParameter", "message": "fixture"})
+            return httpx.Response(200, json=asr_response("合成语音的转写"))
+        messages = data.get("input", data)["messages"]
+        kind, content = prompts[messages[0]["content"]]
+        if kind == "speaking-text" and vendor == "dashscope":
+            content = {
+                **content,
+                "review_recommended": True,
+                "review_reasons": ["合成转写存在歧义"],
+            }
+        calls.http.append((kind, vendor, data))
+        return _provider_response(vendor, json.dumps(content, ensure_ascii=False))
+
+    original_client = dashscope.Client
+
+    def client(**kwargs):
+        if "base_url" in kwargs:
+            return original_client(**kwargs)
+        call = {}
+        calls.tts.append(call)
+        return fake_client([bytes(320), FINISHED], call)(**kwargs)
+
+    monkeypatch.setattr(network, "handle", handle)
+    monkeypatch.setattr(dashscope, "Client", client)
+
+    class StreamingISE(FakeSocket):
+        def recv(self):
+            if self.sent[-1]["business"].get("aus") == 4:
+                business = self.sent[0]["business"]
+                text = business["text"].removeprefix("\ufeff")
+                category, score = TARGETS[text]
+                assert business["category"] == category
+                assert business["group"] == "pupil"
+                assert business.get("grade") == ("junior" if category == "read_sentence" else None)
+                calls.ise.append((text, category))
+                if calls.late is not None:
+                    redo, calls.late = calls.late, None
+                    redo()
+                    score = 20  # Old evidence would visibly change the current score.
+                xml = response_xml(category, f'total_score="{score}"')
+                self.response = json.dumps(
+                    {
+                        "code": 0,
+                        "data": {"status": 2, "data": base64.b64encode(xml.encode()).decode()},
+                    }
+                )
+            return super().recv()
+
+    monkeypatch.setattr(websocket, "create_connection", lambda *a, **kw: StreamingISE(None))
+    for key, path in {
+        "FIXED_AUDIO_ROOT": "fixed",
+        "RECORDING_ROOT": "recordings",
+        "EVALUATION_DERIVED_AUDIO_ROOT": "formal-derived",
+        "INTERACTION_DERIVED_AUDIO_ROOT": "process-derived",
+    }.items():
+        monkeypatch.setenv(key, str(tmp_path / path))
+    guidance = tmp_path / "guidance.txt"
+    guidance.write_text("fixture guidance", encoding="utf-8")
+    monkeypatch.setenv("SPEAKING_GUIDANCE_PROMPT_FILE", str(guidance))
+    monkeypatch.setenv("SPEAKING_GUIDANCE_MODEL", "qwen-plus")
+    for name in ("FIXED_AUDIO_CONFIG_JSON", "INTERACTION_TTS_CONFIG_JSON"):
+        monkeypatch.setenv(name, json.dumps(AUDIO_CONFIG))
+    return calls
+
+
+def ok(response):
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def play(client, url, headers, attempt, kind="INITIAL_PROMPT", **extras):
+    started = ok(
+        client.post(
+            url + "/playbacks",
+            headers=headers,
+            json={"attempt_id": attempt, "request_id": str(uuid4()), "kind": kind, **extras},
+        )
+    )
+    ok(
+        client.post(
+            url + f"/playbacks/{started['playback_id']}/finish",
+            headers=headers,
+            json={"attempt_id": attempt, "completed": True},
+        )
+    )
+
+
+def record(client, url, headers, attempt, data, **extras):
+    rid = ok(
+        client.post(
+            url + "/recordings",
+            headers=headers,
+            json={"attempt_id": attempt, "request_id": str(uuid4()), **extras},
+        )
+    )["recording_id"]
+    ok(
+        client.post(
+            url + f"/recordings/{rid}/content",
+            headers={**headers, "X-Attempt-Id": attempt, "Content-Type": "audio/wav"},
+            content=data,
+        )
+    )
+    return rid
+
+
+def submit_recording(client, flow, index, kind, replay):
+    attempt = recording_http.deliver(client, flow, index, replay=replay)
+    url = recording_http.base(flow, index)
+    rid = record(client, url, flow["headers"], attempt, pcm((4096, 9600)).getvalue())
+    submitted = ok(
+        recording_http.submit(
+            client, flow, attempt, rid, index, request=str(uuid4()), task_type=kind
+        )
+    )
+    return attempt, UUID(submitted["submission_id"])
+
+
+def dialogue(client, flow, index, interaction):
+    url, headers = recording_http.base(flow, index), flow["headers"]
+    attempt = ok(client.post(url + "/attempt", headers=headers))["attempt_id"]
+    for sample, length, replays in ((4096, 6400, 2), (20000, 12800, 1)):
+        state = ok(client.get(flow["root"], headers=headers))["tasks"][index]["dialogue"]
+        turn = {"turn_id": state["turn_id"]}
+        play(client, url, headers, attempt, **turn)
+        for _ in range(replays):
+            play(client, url, headers, attempt, "USER_REPLAY", **turn)
+        record(client, url, headers, attempt, pcm((sample, length)).getvalue(), **turn)
+        drain(interaction)
+    out = ok(
+        client.post(
+            url + "/submissions/dialogue",
+            headers=headers,
+            json={"attempt_id": attempt, "finish_request_id": "dialogue-complete"},
+        )
+    )
+    return UUID(out["submission_id"])
+
+
+def speaking(client, flow, index, interaction):
+    ok(policy(client, 1))
+    url, headers = recording_http.base(flow, index), flow["headers"]
+    attempt = recording_http.deliver(client, flow, index)
+    record(client, url, headers, attempt, pcm((4096, 9600)).getvalue())
+    drain(interaction)
+    help_id = ok(
+        client.post(
+            url + "/help-requests",
+            headers=headers,
+            json={"attempt_id": attempt, "request_id": "speaking-help"},
+        )
+    )["help_request_id"]
+    drain(interaction)
+    play(client, url, headers, attempt, "GUIDANCE", help_request_id=help_id)
+    record(client, url, headers, attempt, pcm((8192, 12800)).getvalue())
+    drain(interaction)
+    return UUID(ok(finish_speaking(client, url, headers, attempt))["submission_id"])
+
+
+def stored_evidence(session):
+    raw = {
+        row.evaluation_id: (row.job_id, row.status, row.input_fingerprint, row.payload)
+        for row in session.scalars(select(RawEvaluation))
+    }
+    tasks = {
+        row.submission_id: (row.score_id, row.raw_evaluation_ids, row.result)
+        for row in session.scalars(select(AutomaticTaskScore))
+    }
+    paper = session.scalars(select(AutomaticPaperScore)).one()
+    return raw, tasks, (paper.score_id, paper.result)
+
+
+def assert_jobs(session, submitted, flow, grade, old_submission):
+    jobs = list(session.scalars(select(EvaluationJob)))
+    active = [job for job in jobs if job.submission_id in submitted]
+    assert len(active) == 8 and len(jobs) == 8 + bool(old_submission)
+    assert len(list(session.scalars(select(EvaluationIntent)))) == len(jobs)
+    assert {job.submission_id for job in active} == set(submitted[5:])
+    assert set(session.scalars(select(CloseManifestEntry.submission_id))) == set(submitted)
+    for job in active:
+        plan = session.get(EvaluationPlan, job.paper_entry_id)
+        task = session.get(Submission, job.submission_id)
+        raw = session.scalars(
+            select(RawEvaluation).where(
+                RawEvaluation.job_id == job.job_id, RawEvaluation.status == "READY"
+            )
+        ).one()
+        refs = raw.input_refs
+        assert job.status == "READY" and job.requirement == plan.requirements[job.requirement_index]
+        assert raw.input_fingerprint == job.input_fingerprint and refs == job.input_refs
+        assert refs["submission_id"] == str(job.submission_id)
+        assert refs["task_revision_id"] == str(plan.task_revision_id)
+        assert refs["paper_entry_id"] == str(job.paper_entry_id)
+        source = job.requirement["source"]
+        if source in ("iflytek-ise", "dashscope-qwen3-asr", "local-qa-acoustic"):
+            recording = session.get(Recording, UUID(task.inputs["recording_id"]))
+            assert refs["dependencies"]["recording_id"] == str(recording.recording_id)
+            assert refs["dependencies"]["sha256"] == recording.sha256
+        if source == "iflytek-ise":
+            assert (
+                raw.payload["scores"]["total_score"]
+                == (85, 64, 0)[submitted.index(job.submission_id) - 5]
+            )
+        if source in ("dialogue-text-evaluation", "local-dialogue-acoustic"):
+            assert [turn["recording_id"] for turn in refs["dependencies"]["turns"]] == [
+                turn["recording_id"] for turn in task.inputs["turns"]
+            ]
+            assert [turn["asr_evidence_id"] for turn in refs["dependencies"]["turns"]] == [
+                turn["asr"]["evidence_id"] for turn in task.inputs["turns"]
+            ]
+            assert [turn["sha256"] for turn in refs["dependencies"]["turns"]] == [
+                turn["sha256"] for turn in task.inputs["turns"]
+            ]
+            assert [turn["replay_count"] for turn in task.inputs["turns"]] == [2, 1]
+            if source == "local-dialogue-acoustic":
+                assert [x["stats"]["active_samples"] for x in raw.payload["turns"]] == [6400, 12800]
+            else:
+                assert raw.execution_snapshot["provider"] == (
+                    "dashscope" if grade == "小班" else "deepseek"
+                )
+        if source == "qa-text-evaluation":
+            assert refs["dependencies"]["asr"]["recording_id"] == task.inputs["recording_id"]
+            assert raw.execution_snapshot["provider"] == "dashscope"
+        if task.inputs.get("schema") == "speaking-input-v1":
+            segment_ids = [item["segment_id"] for item in task.inputs["segments"]]
+            assert len(segment_ids) == 2 and task.inputs["effective_help_count"] == 1
+            assert [
+                item["segment_id"] for item in refs["speaking_source"]["segments"]
+            ] == segment_ids
+            assert refs["dependencies"]["speaking_consumption"]["segment_ids"] == segment_ids
+            assert [item["sha256"] for item in refs["speaking_source"]["segments"]] == [
+                item["sha256"] for item in task.inputs["segments"]
+            ]
+            if source == "local-speaking-acoustic":
+                assert job.requirement["version"] == "2"
+    if old_submission:
+        old_job = next(job for job in jobs if job.submission_id == old_submission)
+        old_raw = session.scalars(
+            select(RawEvaluation).where(RawEvaluation.job_id == old_job.job_id)
+        ).one()
+        assert old_raw.payload["scores"]["total_score"] == 20
+        assert old_submission not in set(session.scalars(select(AutomaticTaskScore.submission_id)))
+    assert [task["task_type"] for task in flow["tasks"][:5]] == ["instruction"] * 5
+
+
+def teacher_decision(client, endpoint, task, revision, action, **extra):
+    return ok(
+        client.post(
+            f"{endpoint}/reviews/{task['session_task_id']}/decisions",
+            headers=AUTH,
+            json={
+                "submission_id": task["submission_id"],
+                "operation_id": action,
+                "expected_revision": revision,
+                "action": action,
+                **extra,
+            },
+        )
+    )
+
+
+@pytest.mark.parametrize("grade", ["小班", "中班", "大班"])
+def test_trial_2026_complete_assessment(db, bank, client, providers, monkeypatch, grade):
+    if grade == "大班":
+        monkeypatch.setenv("TRIAL_2026_SPEAKING_TEXT_MODEL", "deepseek-flash")
+    paper, version = make_draft(db, bank, grade, dialogue_rounds=2)
+    published = ok(
+        client.post(
+            f"/teacher/papers/{paper}/publish", headers=AUTH, json={"expected_version": version}
+        )
+    )
+    assert published["scoring_plugin_id"] == "trial_2026"
+    assert published["scoring_plugin_version"] == "1.0.0"
+    prepare_audio(db, paper, AudioStore(), DashScopeSynthesizer())
+    fixed_tts = len(providers.tts)
+    assert fixed_tts > 0
+    interaction = build_worker(db)
+
+    if grade == "小班":
+        # Publication has already frozen the word target and all ASR parameters.
+        write(db, bank, replace(CONTENT, reference_answer="新版本不会被读出"), code=f"{paper}-5")
+        with Session(db) as session, session.begin():
+            save(
+                session,
+                provider="dashscope",
+                model="qwen-plus",
+                region="cn-beijing",
+                workspace="runtime-space",
+                api_key="fixture-runtime-key",
+            )
+    monkeypatch.setenv("DASHSCOPE_WORKSPACE", "new-deployment")
+    monkeypatch.setenv(
+        "TRIAL_2026_SPEAKING_TEXT_MODEL", "qwen-plus" if grade == "大班" else "deepseek-flash"
+    )
+    create = create_body(paper)
+    if grade == "中班":
+        create["review_policy"]["task_type_ratios"] = {"repetition": 1, "speaking": 1}
+    sid = ok(client.post("/teacher/assessment/sessions", headers=AUTH, json=create))["session_id"]
+    endpoint = f"/teacher/sessions/{sid}"
+    root = f"/assessment/sessions/{sid}"
+    headers = access(issue(client, sid))
+    flow = {
+        "root": root,
+        "headers": headers,
+        "tasks": ok(client.get(root, headers=headers))["tasks"],
+    }
+    submitted = []
+    for index, choice in enumerate("ABABA"):
+        attempt = recording_http.deliver(client, flow, index, replay=2 if index == 0 else 0)
+        out = ok(
+            client.post(
+                recording_http.base(flow, index) + "/submissions/instruction",
+                headers=headers,
+                json={
+                    "attempt_id": attempt,
+                    "submit_request_id": "choice",
+                    "selected_choice_id": choice,
+                },
+            )
+        )
+        submitted.append(UUID(out["submission_id"]))
+    with Session(db) as session:
+        assert list(session.scalars(select(EvaluationIntent))) == []
+    assert not providers.http and not providers.ise
+
+    old_submission = None
+    if grade == "小班":
+        old_attempt, old_submission = submit_recording(client, flow, 5, "repetition", 0)
+
+        def redo_during_request():
+            ok(
+                client.post(
+                    recording_http.base(flow, 5) + "/redo",
+                    headers=headers,
+                    json={
+                        "redo_request_id": "replace-recording",
+                        "expected_attempt_id": old_attempt,
+                    },
+                )
+            )
+
+        providers.late = redo_during_request
+        assert build_evaluation_worker(db).run_once()
+        assert providers.late is None
+    for index, replays in enumerate((2, 1, 0), 5):
+        _, submission = submit_recording(client, flow, index, "repetition", replays)
+        submitted.append(submission)
+    submitted.append(dialogue(client, flow, 8, interaction))
+    if grade == "小班":
+        _, submission = submit_recording(client, flow, 9, "qa", 0)
+    else:
+        submission = speaking(client, flow, 9, interaction)
+    submitted.append(submission)
+
+    task_calls, paper_calls = [], []
+    actual_task, actual_paper = PLUGIN.score_task, PLUGIN.score_paper
+
+    def score_task(context, raw, facts):
+        task_calls.append(context["paper_entry_id"])
+        return actual_task(context, raw, facts)
+
+    def score_paper(context, scores):
+        paper_calls.append(len(scores))
+        return actual_paper(context, scores)
+
+    monkeypatch.setattr(PLUGIN, "score_task", score_task)
+    monkeypatch.setattr(PLUGIN, "score_paper", score_paper)
+    ok(client.post(root + "/close", headers=headers, json={"close_request_id": "final-input"}))
+    state = ok(client.get(root, headers=headers))
+    assert state["status"] == "INPUT_CLOSED" and all(
+        row["submission_exists"] for row in state["tasks"]
+    )
+    response = client.post(
+        recording_http.base(flow, 0) + "/redo",
+        headers=headers,
+        json={"redo_request_id": "closed", "expected_attempt_id": state["tasks"][0]["attempt_id"]},
+    )
+    assert response.status_code == 409
+    assert not settlement_once(db)
+    assert not ok(client.get(root, headers=headers))["final_result_available"]
+    assert not ok(client.get(endpoint + "/result", headers=AUTH))["ready"]
+    assert client.get(endpoint + "/scoring", headers=headers).status_code == 401
+
+    providers.formal = True
+    worker = build_evaluation_worker(db)
+    if grade == "小班":
+        providers.fail_asr = True
+        drain(worker)
+        with Session(db) as session, session.begin():
+            qa_jobs = {
+                job.requirement["source"]: job
+                for job in session.scalars(
+                    select(EvaluationJob).where(EvaluationJob.submission_id == submission)
+                )
+            }
+            failed = qa_jobs["dashscope-qwen3-asr"]
+            assert failed.status == "FAILED"
+            assert qa_jobs["local-qa-acoustic"].status == "READY"
+            assert qa_jobs["qa-text-evaluation"].status == "WAITING"
+            failed_raw = session.scalars(
+                select(RawEvaluation).where(RawEvaluation.job_id == failed.job_id)
+            ).one()
+            assert failed_raw.payload is None
+            assert not any(kind == "qa-text" for kind, _, _ in providers.http)
+            failed_fingerprint = failed_raw.input_fingerprint
+            failed_job = failed.job_id
+        assert not settlement_once(db)
+        assert not ok(client.get(endpoint + "/result", headers=AUTH))["ready"]
+        with Session(db) as session, session.begin():
+            assert (
+                session.scalar(
+                    select(AutomaticTaskScore).where(AutomaticTaskScore.submission_id == submission)
+                )
+                is None
+            )
+            authorize_retry(session, failed_job)
+        worker = build_evaluation_worker(db)
+
+    drain(worker)
+    with Session(db) as session:
+        assert_jobs(session, submitted, flow, grade, old_submission)
+        if grade == "小班":
+            retried = session.get(EvaluationJob, failed_job)
+            assert (retried.attempts, retried.input_fingerprint) == (2, failed_fingerprint)
+    assert Counter(providers.ise) == Counter(
+        [("小 猫", "read_word")] * (2 if old_submission else 1)
+        + [("我们一起读故事", "read_sentence"), ("西瓜", "read_word")]
+    )
+    counts = Counter((kind, vendor) for kind, vendor, _ in providers.http)
+    expected_calls = {
+        ("process-asr", "dashscope"): 2 if grade == "小班" else 4,
+        ("formal-asr", "dashscope"): 2,
+        ("followup", "dashscope" if grade == "小班" else "deepseek"): 1,
+        ("dialogue-text", "dashscope" if grade == "小班" else "deepseek"): 1,
+    }
+    if grade == "小班":
+        expected_calls["qa-text", "dashscope"] = 1
+    else:
+        expected_calls["guidance", "dashscope"] = 1
+        expected_calls["speaking-text", "deepseek" if grade == "大班" else "dashscope"] = 1
+    assert counts == expected_calls
+    assert all(
+        data["fixture_host"].startswith("offline-space.")
+        for kind, _, data in providers.http
+        if kind == "formal-asr"
+    )
+    assert len(providers.tts) - fixed_tts == (1 if grade == "小班" else 2)
+    external_counts = (len(providers.http), len(providers.ise), len(providers.tts))
+    assert not build_evaluation_worker(db).run_once()
+
+    assert settlement_once(db) is (grade != "中班")
+    initial = ok(client.get(endpoint + "/scoring", headers=AUTH))
+    auto_total, adopted_total, level = EXPECTED[grade]
+    assert initial["automatic_paper_score"]["result"]["value"]["total_score"] == auto_total
+    expected_scores = [4.75, 0, 5, 0, 5, 3.75, 3.2, 0, 3, 3.8 if grade == "小班" else 3.75]
+    assert [
+        row["automatic_score"]["result"]["value"]["score"] for row in initial["tasks"]
+    ] == expected_scores
+    for row in initial["tasks"]:
+        value = row["automatic_score"]["result"]["value"]
+        if row["task_type"] == "dialogue":
+            assert value["dimensions"]["speech_clarity_fluency_score"] == 0.75
+            assert value["replay_deduction"]["applied_deduction"] == 0.5
+        if row["task_type"] == "speaking":
+            assert value["dimensions"]["speech_clarity_fluency_score"] == 1
+            assert value["support"]["applied_deduction"] == 0.25
+    with Session(db) as session:
+        initial_evidence = stored_evidence(session)
+    if grade == "中班":
+        assert not ok(client.get(endpoint + "/result", headers=AUTH))["ready"]
+        assert not ok(client.get(root, headers=headers))["final_result_available"]
+        selected = [row for row in initial["tasks"] if row["review_status"] == "PENDING"]
+        assert [row["task_type"] for row in selected] == ["repetition"] * 3 + ["speaking"]
+        assert [row["review_reason"] for row in selected] == ["SAMPLED"] * 3 + [
+            "SAMPLED+MODEL_RECOMMENDED"
+        ]
+        for revision, row in enumerate(selected[:-1]):
+            # Operation identity is scoped to this manifest, so each confirmation is unique.
+            reply = teacher_decision(
+                client, endpoint, row, revision, "CONFIRM", operation_id=f"confirm-{revision}"
+            )
+            assert not reply["final_result_created"]
+        reply = teacher_decision(client, endpoint, selected[-1], 3, "OVERRIDE", override_value=4.5)
+        assert reply["final_result_created"]
+    final = ok(client.get(endpoint + "/result", headers=AUTH))
+    assert final["ready"] and final["status"] == "COMPLETED"
+    result = final["paper_score"]["result"]["value"]
+    assert (result["total_score"], result["total_score_percent"], result["level"]) == (
+        adopted_total,
+        round(adopted_total * 20, 2),
+        level,
+    )
+    assert [(row["task_type"], row["score"]) for row in result["task_type_summaries"]][:2] == [
+        ("instruction", 2.95),
+        ("repetition", 2.085),
+    ]
+    if grade == "中班":
+        assert final["tasks"][-1]["effective_score"]["value"] == {"score": 4.5}
+        assert final["tasks"][-1]["automatic_score"]["result"]["value"]["score"] == 3.75
+        assert final["tasks"][5]["effective_score"]["value"]["score"] == 3.75
+    assert len(task_calls) == len(set(task_calls)) == 10
+    assert paper_calls == [10] * (5 if grade == "中班" else 1)
+    assert not any(
+        secret in str(final)
+        for secret in ("input_refs", "reference_answer", "system_prompt", "合成语音的转写")
+    )
+    assert not build_evaluation_worker(db).run_once()
+    assert not settlement_once(db)
+    assert ok(client.get(endpoint + "/result", headers=AUTH)) == final
+    assert (len(providers.http), len(providers.ise), len(providers.tts)) == external_counts
+    assert len(task_calls) == 10 and len(paper_calls) == (5 if grade == "中班" else 1)
+    with Session(db) as session:
+        assert stored_evidence(session) == initial_evidence
+        assert str(session.scalars(select(FinalScoreResult)).one().result_id) == final["result_id"]
+    print(
+        grade,
+        len(submitted),
+        8,
+        auto_total,
+        result["total_score"],
+        final["status"],
+        dict(counts),
+        "ISE",
+        len(providers.ise),
+        "TTS",
+        len(providers.tts),
+    )

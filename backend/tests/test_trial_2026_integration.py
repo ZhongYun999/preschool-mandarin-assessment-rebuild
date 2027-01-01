@@ -65,7 +65,7 @@ def deployment(db, monkeypatch):
         save(session, provider="deepseek", model="deepseek-flash", api_key="offline-chat-key")
 
 
-def make_draft(db, bank, grade, *, damage=None):
+def make_draft(db, bank, grade, *, damage=None, dialogue_rounds=1):
     paper = draft(db, bank)
     open_type = "qa" if grade == "小班" else "speaking"
     types = ["instruction"] * 5 + ["repetition"] * 3 + ["dialogue", open_type]
@@ -82,7 +82,7 @@ def make_draft(db, bank, grade, *, damage=None):
                 CONTENT,
                 task_type=kind,
                 grade_level="大班" if damage == "grade" and index == 0 else grade,
-                target_rounds=1 if kind == "dialogue" else None,
+                target_rounds=dialogue_rounds if kind == "dialogue" else None,
                 reference_answer=next(references) if kind == "repetition" else "A",
             ),
             code=f"{paper}-{index}",
