@@ -151,6 +151,8 @@ else:
 
 插件计划使用 `plugin_id = "trial_2026"`、`implementation_version = "1.0.0"`，业务名称为 `trial_2026_v1`。以下是该插件的适用条件。题库学段仍支持自由文本，平台试卷结构由各自合同决定。
 
+### 10.1 整卷汇总
+
 | 题型 | 小班题数／权重 | 中班题数／权重 | 大班题数／权重 |
 |---|---:|---:|---:|
 | 指令 `instruction` | 5／30% | 5／20% | 5／20% |
@@ -165,4 +167,11 @@ else:
 - 题型分与加权贡献使用 `Decimal`，输入分和中间结果不额外舍入。整卷总分以 `ROUND_HALF_UP` 保留两位小数。百分制取舍入后总分乘 20，档位同样基于舍入后总分，4.50 起为优秀，4.00 起为良好，3.00 起为合格，低于 3.00 为不合格。
 - 纯函数输出可序列化的 `total_score`、`total_score_percent`、`level`、`task_type_summaries`。每个参与计分的题型提供 `task_type`、`score`、`weight`、`weighted_score`。
 
-SCORING-01A 已实现结构校验和纯整卷算法。单题正式算法及其评测需求待实现；生产插件注册、发布预检、初始结算和教师复核接入待完成。接入时由调用者传入冻结题目学段，并按本插件的单题采用分合同提供 `score.score`。
+### 10.2 Instruction 图片选择题
+
+- 单题算法读取冻结 `task_context.task_type = "instruction"` 和 `reference_answer`，以及 Submission 的 `selected_choice_id` 和 `replay_playback_ids`。两个选项均须为 A、B 或 C。重播列表须存在，元素为唯一的非空字符串；空列表表示零次重听。缺失或非法事实拒绝评分。Instruction 无原始评价依赖，正式插件应将该题型的 `evaluation_requirements` 声明为 `[]`。
+- 答对基础分为 5，答错为 0。设 `R = len(replay_playback_ids)`，超额次数为 `max(0, R - 1)`，实际扣分为基础分与 `0.25 × 超额次数` 中的较小值，自动分为基础分减实际扣分。第一次有效主动重听免费，重听次数不设上限。
+- 自动结果仅含 `score`、`base_score`、`is_correct`、`replay_count`、`excess_replay_count`、`replay_deduction`，保存为 JSON。整卷汇总读取结果中的 `score`。
+- 教师覆盖分接受 0～5 的有限 JSON 数值，布尔值与数字字符串无效。保留传入分值，直接生成 `{"score": override_value}`，无需按步长调整、舍入或再扣重听分。原自动结果及说明保留在自动评分记录，确认原分仍由复核基础设施处理。
+
+SCORING-01A 已实现结构校验和纯整卷算法。SCORING-01B1 已实现 Instruction 自动评分及教师覆盖分纯函数。其余题型单题评分和评测需求、生产插件注册、发布预检、初始结算及教师复核接入待完成。接入时需传入冻结学段和采用分，并核对教师评分 API 对 Instruction 解释字段的安全投影。
