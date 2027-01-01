@@ -182,8 +182,9 @@ def settle_session(db: Session, *, session_id: UUID, registry: Registry = PRODUC
             or plan.task_revision_id != revision.task_revision_id
             or (plan.plugin_id, plan.plugin_version)
             != (paper.scoring_plugin_id, paper.scoring_plugin_version)
-            or registry.requirements_for(plan.plugin_id, plan.plugin_version, revision.task_type)
-            != plan.requirements
+            or not registry.matches_frozen_plan(
+                plan.plugin_id, plan.plugin_version, revision, plan.requirements
+            )
         ):
             raise ValueError("Frozen scoring plan is unavailable or inconsistent")
         evidence = _evidence(db, submission, entry, revision, plan, registry)
@@ -282,6 +283,7 @@ def settle_session(db: Session, *, session_id: UUID, registry: Registry = PRODUC
                         "paper_entry_id": str(entry.paper_entry_id),
                         "position": entry.position,
                         "task_type": revision.task_type,
+                        "grade_level": revision.grade_level,
                         "score": score.result,
                     }
                     for entry, revision, score in scores

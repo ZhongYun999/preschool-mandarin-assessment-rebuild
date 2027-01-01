@@ -168,13 +168,12 @@ def create_session(
         .order_by(PaperEntry.position)
     ).all()
     for entry, revision, plan in rows:
-        declared = registry.requirements_for(
-            paper.scoring_plugin_id, paper.scoring_plugin_version, revision.task_type
-        )
-        if (
-            declared is None
-            or plan.requirements != declared
-            or not registry.valid_plan(revision.task_type, plan.requirements)
+        if (plan.task_revision_id, plan.plugin_id, plan.plugin_version) != (
+            revision.task_revision_id,
+            paper.scoring_plugin_id,
+            paper.scoring_plugin_version,
+        ) or not registry.matches_frozen_plan(
+            plan.plugin_id, plan.plugin_version, revision, plan.requirements
         ):
             raise ValueError("Frozen evaluation contract is unavailable or incompatible")
     result = AssessmentSession(

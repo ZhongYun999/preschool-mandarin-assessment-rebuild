@@ -148,8 +148,7 @@ class ResultView(BaseModel):
     tasks: list[ResultTask] = []
 
 
-# Plugin outputs have no public projection contract. Only recognized numeric
-# score fields are returned; strings and unknown fields remain private.
+# Only recognized score fields and specified categorical values are exposed.
 _SAFE_FIELDS = frozenset(
     {
         "score",
@@ -166,8 +165,37 @@ _SAFE_FIELDS = frozenset(
         "pragmatic",
         "weight",
         "weighted_score",
+        "total_score",
+        "total_score_percent",
+        "task_type_summaries",
+        "base_score",
+        "ise_total_score",
+        "replay_count",
+        "excess_replay_count",
+        "total_excess_replay_count",
+        "replay_deduction",
+        "turns",
+        "position",
+        "support",
+        "effective_help_count",
+        "applied_deduction",
+        "base_expression_naturalness_score",
+        "content_coherence_score",
+        "speech_clarity_fluency_score",
+        "vocabulary_grammar_score",
+        "expression_naturalness_independence_score",
+        "grammar_score",
+        "semantic_score",
+        "pragmatic_score",
+        "completeness_score",
+        "participation_interaction_score",
+        "relevance_pragmatics_score",
     }
 )
+_SAFE_LABELS = {
+    "level": ("优秀", "良好", "合格", "不合格"),
+    "task_type": ("instruction", "repetition", "qa", "speaking", "dialogue"),
+}
 _SAFE_ERRORS = frozenset(
     {
         "SUPERSEDED",
@@ -192,6 +220,18 @@ def _project(value):
     if isinstance(value, dict):
         output, redacted = {}, False
         for key, item in value.items():
+            if key in _SAFE_LABELS:
+                if isinstance(item, str) and item in _SAFE_LABELS[key]:
+                    output[key] = item
+                else:
+                    redacted = True
+                continue
+            if key == "is_correct":
+                if type(item) is bool:
+                    output[key] = item
+                else:
+                    redacted = True
+                continue
             if key not in _SAFE_FIELDS:
                 redacted = True
                 continue

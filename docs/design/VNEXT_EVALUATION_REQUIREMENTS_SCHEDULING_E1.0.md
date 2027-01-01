@@ -48,6 +48,8 @@ class ContentScoringV1:
 
 可在发布事务中将冻结依赖解析为 `EvaluationPlan` 或等价不可变数据；无须额外创建教师可编辑的复杂配置表。
 
+`trial_2026 / 1.0.0` 在预检按 `TaskRevision` 生成逐题计划。发布事务保存通过合同校验的结果，复制时保留继承的计划。场次创建和结算校验冻结计划的结构、来源、依赖及参数。历史静态计划仍可原样复制及发布，场次创建和结算继续与插件的固定声明比较。
+
 ## 5. 按需调度时序
 
 1. 客户端提交并获得服务端已确认的 Submission；对于 Speaking／Dialogue，只有达到各自规定的封存条件才能进入相应正式评价。
@@ -58,11 +60,11 @@ class ContentScoringV1:
 6. 教师复核某题的系统转换分时，只形成覆盖记录和新的有效单题分；仅再次运行同版 `score_paper()`。不重新发出 LLM、ASR、ISE 或 `score_task()` 请求。
 7. 对儿童和一般正式结果页面只展示数据库已固化的最终结果；中途未完成或失败时只显示“成绩生成中／成绩暂不可用”，内部诊断可显示 N/A 与原因。
 
-`local-qa-acoustic/1` 已由通用后台 Worker 消费。它只依赖冻结的 QA 回答录音，可以与 ASR 独立调度。后续 `trial_2026` 正式插件的 QA 需求为 `dashscope-qwen3-asr/1`、依赖该 ASR 的 `qa-text-evaluation/1` 和独立的 `local-qa-acoustic/1`。
+`trial_2026` 的 Instruction 计划为空。Repetition 冻结一条 `iflytek-ise/1`，类别、组别和年级按 S1.0 §10.3 解析。QA 冻结 `dashscope-qwen3-asr/1`、显式依赖该 ASR 的 `qa-text-evaluation/1`，以及独立消费冻结录音的 `local-qa-acoustic/1`。
 
-后续 `trial_2026` 的 Speaking 冻结计划只选一个正式文本供应商（`dashscope-speaking-text/1` 或 `deepseek-speaking-text/1`），其上游为全量分段 `dashscope-speaking-qwen3-asr/1`。独立的 `local-speaking-acoustic/2` 仅依赖冻结录音。后台 Speaking 专用调度按声学合同版本消费 v1 和 v2。
+`trial_2026` 的 Speaking 冻结计划只选一个正式文本供应商（`dashscope-speaking-text/1` 或 `deepseek-speaking-text/1`），其上游为全量分段 `dashscope-speaking-qwen3-asr/1`。模型由发布环境的 `TRIAL_2026_SPEAKING_TEXT_MODEL` 指定，默认 `qwen-plus`。独立的 `local-speaking-acoustic/2` 仅依赖冻结录音。后台 Speaking 专用调度按声学合同版本消费 v1 和 v2。
 
-通用后台 Worker 支持 `dialogue-text-evaluation/1`。发布计划冻结合同和 Prompt 版本／SHA；执行快照绑定当次实际选用的 Qwen 或 DeepSeek 配置。该来源直接消费已提交的过程 ASR 证据。后续 `trial_2026` 对话题的冻结计划只声明 `dialogue-text-evaluation/1` 与 `local-dialogue-acoustic/1`，两个 Job 独立调度，各自覆盖整份冻结提交。无额外 ASR Job 或 `depends_on`。
+`trial_2026` 的 Dialogue 冻结计划只声明 `dialogue-text-evaluation/1` 与 `local-dialogue-acoustic/1`，两个 Job 独立调度，各自覆盖整份冻结提交。文本来源直接消费已提交的过程 ASR 证据。QA 和 Dialogue 文本评价的发布计划冻结合同、Prompt 版本与 SHA，执行快照绑定当次实际选用的 Qwen 或 DeepSeek 配置。
 
 ## 6. ISE 对开放题的特殊要求
 

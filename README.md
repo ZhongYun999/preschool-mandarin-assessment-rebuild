@@ -119,6 +119,8 @@ python -m app.workers.background settlement
 - 两种模式均仅自动处理 `teacher-management` 场次。空闲等待 2 秒，遇到暂时的数据库连接故障等待 5 秒。Ctrl+C 或 SIGTERM 结束当前操作后停止领取，重启从数据库事实继续。既有显式和单轮入口仍可用于受控操作。
 - 所有实例使用相同的 `DATABASE_URL`。评价实例还需要相同的 `RECORDING_ROOT` 与派生音频目录。设置 `EVALUATION_DERIVED_AUDIO_ROOT` 可指定私有派生目录，默认是录音目录下的 `evaluation-derived`。音频准备使用冻结合同匹配的 FFmpeg 和 FFprobe。
 - 按需要设置私有凭据。Qwen ASR 和 Speaking 文本用 `DASHSCOPE_API_KEY`，Speaking DeepSeek 文本用 `DEEPSEEK_API_KEY`，跟读 ISE 用 `IFLYTEK_ISE_APP_ID`、`IFLYTEK_ISE_API_KEY` 和 `IFLYTEK_ISE_API_SECRET`。QA 文本评价读取教师端全局 LLM 配置及其凭据，使用相同的 `VNEXT_LLM_PROVIDER_ENCRYPTION_KEY`。启动评价模式后，冻结计划中的付费来源可发起真实调用。
+- 教师发布试卷时可选择 `trial_2026 / 1.0.0`。发布服务和评价 Worker 需要可用的 FFmpeg、FFprobe；正式 ASR 按 `DASHSCOPE_REGION`、`DASHSCOPE_WORKSPACE` 冻结。QA 和 Dialogue 的正式文本评价使用教师端全局 LLM 配置及凭据。
+- `TRIAL_2026_SPEAKING_TEXT_MODEL` 只影响新解析的 Speaking 计划，默认 `qwen-plus`。可选的 Qwen 模型为 `qwen-plus`、`qwen3.5-plus`、`qwen3.6-plus`，使用 DashScope 地域、Workspace 和凭据。可选的 DeepSeek 模型为 `deepseek-flash`、`deepseek-v4-pro`，使用 `DEEPSEEK_API_KEY`。Speaking 的全量分段 ASR 始终使用 DashScope。
 
 当前生产 Registry 尚无完整注册的评分插件。`trial_2026` 已提供整卷聚合算法，完整评分插件继续由评分专项接入。上述来源只处理已冻结的评价需求。Dialogue 独立评价、QA 声学评价和开放题 ISE 仍缺少生产评价合同。
 
