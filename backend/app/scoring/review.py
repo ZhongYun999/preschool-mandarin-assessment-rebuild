@@ -140,6 +140,15 @@ def record_review(
     entry = db.get(PaperEntry, task.paper_entry_id)
     revision_data = db.get(TaskRevision, entry.task_revision_id)
     plan = db.get(EvaluationPlan, entry.paper_entry_id)
+    if (
+        plan is None
+        or (plan.task_revision_id, plan.plugin_id, plan.plugin_version)
+        != (revision_data.task_revision_id, paper.scoring_plugin_id, paper.scoring_plugin_version)
+        or not registry.matches_frozen_plan(
+            plan.plugin_id, plan.plugin_version, revision_data, plan.requirements
+        )
+    ):
+        raise ScoringUnavailable("Frozen scoring plan is unavailable or inconsistent")
     automatic = db.scalar(
         select(AutomaticTaskScore).where(
             AutomaticTaskScore.manifest_id == manifest.manifest_id,
@@ -260,6 +269,7 @@ def record_review(
                 "paper_entry_id": str(current_entry.paper_entry_id),
                 "position": current_entry.position,
                 "task_type": current_revision.task_type,
+                "grade_level": current_revision.grade_level,
                 "score": json.loads(json.dumps(effective)),
             }
         )

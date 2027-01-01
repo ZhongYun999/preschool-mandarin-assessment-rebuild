@@ -102,6 +102,22 @@ def preflight_publication(
         )
         if len(rows) != entry_count or len({row[0].position for row in rows}) != len(rows):
             blockers.append("Paper entry references or positions are invalid")
+        validate_structure = getattr(plugin, "validate_paper_structure", None)
+        if callable(validate_structure):
+            try:
+                validate_structure(
+                    [
+                        {
+                            "paper_entry_id": str(entry.paper_entry_id),
+                            "position": entry.position,
+                            "grade_level": revision.grade_level,
+                            "task_type": revision.task_type,
+                        }
+                        for entry, revision, _, _ in rows
+                    ]
+                )
+            except ValueError as exc:
+                blockers.append(str(exc))
         existing_audio = set(
             session.execute(
                 select(FixedAudio.paper_entry_id, FixedAudio.role)
@@ -124,13 +140,16 @@ def preflight_publication(
                     errors.append("Inherited evaluation plan does not match entry or plugin")
                 requirements = inherited.requirements
             elif plugin is not None:
-                declared = registry.requirements_for(
-                    paper.scoring_plugin_id, paper.scoring_plugin_version, revision.task_type
-                )
-                if declared is None:
-                    errors.append("Plugin does not declare this task type")
-                else:
-                    requirements = declared
+                try:
+                    declared = registry.requirements_for_publication(
+                        paper.scoring_plugin_id, paper.scoring_plugin_version, revision, session
+                    )
+                    if declared is None:
+                        errors.append("Plugin does not declare this task type")
+                    else:
+                        requirements = declared
+                except ValueError as exc:
+                    errors.append(str(exc))
             try:
                 requirements = json.loads(json.dumps(requirements, allow_nan=False))
                 if not isinstance(requirements, list):
@@ -141,7 +160,13 @@ def preflight_publication(
             for req in requirements:
                 if not isinstance(req, dict) or not registry.supports(revision.task_type, req):
                     errors.append("Evaluation contract is unavailable or incompatible")
-            if not registry.valid_plan(revision.task_type, requirements):
+            if not errors and not registry.matches_frozen_plan(
+                paper.scoring_plugin_id,
+                paper.scoring_plugin_version,
+                revision,
+                requirements,
+                publishing_inherited=inherited is not None,
+            ):
                 errors.append("Evaluation dependency plan is invalid")
             audio = {"prompt": revision.prompt_text}
             if not revision.prompt_text:

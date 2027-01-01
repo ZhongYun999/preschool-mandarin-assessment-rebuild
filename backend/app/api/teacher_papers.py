@@ -127,11 +127,25 @@ class PluginView(BaseModel):
     display_name: str
 
 
+class EvaluationDependencyView(BaseModel):
+    requirement_index: int
+    source: str
+    version: str
+
+
+class EvaluationRequirementView(BaseModel):
+    source: str | None
+    version: str | None
+    depends_on: EvaluationDependencyView | None = None
+    category: Literal["read_word", "read_sentence"] | None = None
+
+
 class EntryPreflightView(BaseModel):
     paper_entry_id: UUID
     task_revision_id: UUID
     position: int
     task_type: str
+    requirements: list[EvaluationRequirementView]
     fixed_audio_roles: list[Literal["guide", "prompt"]]
     new_audio_roles: list[Literal["guide", "prompt"]]
     blockers: list[str]
@@ -157,6 +171,38 @@ def _fixed_audio_config() -> dict | None:
     return config
 
 
+def _requirement_view(requirement) -> EvaluationRequirementView:
+    if not isinstance(requirement, dict):
+        # Preserve positions because dependencies reference the original list.
+        return EvaluationRequirementView(source=None, version=None)
+    source, version = requirement.get("source"), requirement.get("version")
+    dependency = requirement.get("depends_on")
+    depends_on = None
+    if (
+        isinstance(dependency, dict)
+        and type(dependency.get("requirement_index")) is int
+        and isinstance(dependency.get("source"), str)
+        and isinstance(dependency.get("version"), str)
+    ):
+        depends_on = EvaluationDependencyView(
+            requirement_index=dependency["requirement_index"],
+            source=dependency["source"],
+            version=dependency["version"],
+        )
+    parameters = requirement.get("parameters")
+    category = None
+    if (source, version) == ("iflytek-ise", "1") and isinstance(parameters, dict):
+        candidate = parameters.get("category")
+        if candidate in ("read_word", "read_sentence"):
+            category = candidate
+    return EvaluationRequirementView(
+        source=source if isinstance(source, str) else None,
+        version=version if isinstance(version, str) else None,
+        depends_on=depends_on,
+        category=category,
+    )
+
+
 def _preflight_view(
     paper: Paper, result: PublicationPreflight, audio_config: dict | None
 ) -> PreflightView:
@@ -176,6 +222,7 @@ def _preflight_view(
                 task_revision_id=entry.revision_id,
                 position=entry.position,
                 task_type=entry.task_type,
+                requirements=[_requirement_view(requirement) for requirement in entry.requirements],
                 fixed_audio_roles=list(entry.fixed_audio),
                 new_audio_roles=list(entry.new_audio_roles),
                 blockers=entry.blockers,

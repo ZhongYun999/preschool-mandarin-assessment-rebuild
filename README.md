@@ -86,7 +86,7 @@ python -m unittest discover -s scripts -p 'test_*.py'
 | `POST /papers/{paper_id}/copy` | 复制成独立草稿，保留实际修订、题序、评分版本及适用的冻结配置。 |
 | `GET /scoring/plugins` | 查看部署中可选的评分插件版本。未部署可选插件时返回空数组。 |
 | `PUT /papers/{paper_id}/scoring-plugin` | 选择服务器提供的 `plugin_id` 和 `implementation_version`。 |
-| `GET /papers/{paper_id}/publication-preflight` | 查询当前版本是否可发布，返回整卷和逐题的阻塞原因、固定音频角色和需新建记录的角色。 |
+| `GET /papers/{paper_id}/publication-preflight` | 查询当前版本是否可发布，返回整卷和逐题阻塞原因、固定音频角色，以及逐题 `requirements` 中的评价来源、版本、上游依赖和适用的 ISE 类别。 |
 | `POST /papers/{paper_id}/publish` | 在事务内重新校验并发布，冻结评分与评价合同，登记待准备的固定音频。 |
 
 编辑已有草稿、选评分插件及发布时传入上次读取的 `edit_version` 作为 `expected_version`。写操作成功时返回试卷详情和当前版本。版本过期返回 409，客户端应重新读取后再提交。发布被领域预检阻止时，409 响应的 `detail` 包含同一预检结构。已发布的试卷可以复制后编辑。
@@ -114,13 +114,15 @@ python -m app.workers.background evaluation
 python -m app.workers.background settlement
 ```
 
-- **评价**按冻结的 `EvaluationPlan` 接收正式提交产生的 `EvaluationIntent`。支持 QA 的 Qwen ASR 与动态文本评价、跟读的讯飞 ISE、Speaking 的 Qwen 分段 ASR、两种文本评价及本地声学评价。分段 ASR 与声学评价各有扫描入口。已被重做取代且尚未外发的作业标为 `SKIPPED`，已外发的旧结果只留在历史提交。过期未外发的执行可恢复，外发结果不明时保留 `UNKNOWN`，由既有显式重试机制处理。
+- **评价**按冻结的 `EvaluationPlan` 接收正式提交产生的 `EvaluationIntent`。支持跟读的词语和句子 ISE、QA 的 Qwen ASR 与正式文本和本地声学、Speaking 的全量分段 Qwen ASR 与 Qwen 或 DeepSeek 正式文本和本地声学 v2，以及 Dialogue 的正式文本和本地声学。Dialogue 文本复用冻结的过程 ASR 证据，Instruction 使用空评价计划。Speaking 分段 ASR 与声学评价各有扫描入口。已被重做取代且尚未外发的作业标为 `SKIPPED`，已外发的旧结果只留在历史提交。过期未外发的执行可恢复，外发结果不明时保留 `UNKNOWN`，由既有显式重试机制处理。
 - **结算**扫描已经关闭输入的场次，使用已保存的证据、单题分及复核事实推进评分和固化。等待评价或复核时保持 `INPUT_CLOSED`，已锁定的场次留到后续扫描。教师最后一次有效复核也可在复核事务中触发固化。已固化的结果不会在重启后重算。
 - 两种模式均仅自动处理 `teacher-management` 场次。空闲等待 2 秒，遇到暂时的数据库连接故障等待 5 秒。Ctrl+C 或 SIGTERM 结束当前操作后停止领取，重启从数据库事实继续。既有显式和单轮入口仍可用于受控操作。
 - 所有实例使用相同的 `DATABASE_URL`。评价实例还需要相同的 `RECORDING_ROOT` 与派生音频目录。设置 `EVALUATION_DERIVED_AUDIO_ROOT` 可指定私有派生目录，默认是录音目录下的 `evaluation-derived`。音频准备使用冻结合同匹配的 FFmpeg 和 FFprobe。
-- 按需要设置私有凭据。Qwen ASR 和 Speaking 文本用 `DASHSCOPE_API_KEY`，Speaking DeepSeek 文本用 `DEEPSEEK_API_KEY`，跟读 ISE 用 `IFLYTEK_ISE_APP_ID`、`IFLYTEK_ISE_API_KEY` 和 `IFLYTEK_ISE_API_SECRET`。QA 文本评价读取教师端全局 LLM 配置及其凭据，使用相同的 `VNEXT_LLM_PROVIDER_ENCRYPTION_KEY`。启动评价模式后，冻结计划中的付费来源可发起真实调用。
+- 按需要设置私有凭据。Qwen ASR 和 Speaking 的 Qwen 文本用 `DASHSCOPE_API_KEY`，Speaking DeepSeek 文本用 `DEEPSEEK_API_KEY`，跟读 ISE 用 `IFLYTEK_ISE_APP_ID`、`IFLYTEK_ISE_API_KEY` 和 `IFLYTEK_ISE_API_SECRET`。QA 和 Dialogue 的正式文本评价读取教师端全局 LLM 配置及其凭据，使用相同的 `VNEXT_LLM_PROVIDER_ENCRYPTION_KEY`。启动评价模式后，冻结计划中的付费来源可发起真实调用。
+- 发布服务和评价 Worker 需要可用的 FFmpeg、FFprobe。正式 ASR 按 `DASHSCOPE_REGION`、`DASHSCOPE_WORKSPACE` 冻结。
+- `TRIAL_2026_SPEAKING_TEXT_MODEL` 只影响新解析的 Speaking 计划，默认 `qwen-plus`。可选的 Qwen 模型为 `qwen-plus`、`qwen3.5-plus`、`qwen3.6-plus`，使用 DashScope 地域、Workspace 和凭据。可选的 DeepSeek 模型为 `deepseek-flash`、`deepseek-v4-pro`，使用 `DEEPSEEK_API_KEY`。Speaking 的全量分段 ASR 始终使用 DashScope。
 
-当前生产 Registry 尚无完整注册的评分插件。`trial_2026` 已提供整卷聚合算法，完整评分插件继续由评分专项接入。上述来源只处理已冻结的评价需求。Dialogue 独立评价、QA 声学评价和开放题 ISE 仍缺少生产评价合同。
+生产 Registry 已注册 `trial_2026 / 1.0.0`，教师发布试卷时可选择。插件覆盖五种题型的单题评分、教师覆盖和整卷汇总。ISE 合同仅支持跟读。三个学段从完整施测、正式 Worker、教师复核到成绩固化的集中验证由 SCORING-01E 完成。
 
 ## 实时作答 Worker
 
@@ -221,13 +223,13 @@ ASR 适配器可用 `recording_input()` 取得所属录音身份、摘要、存�
 
 ### QA 文本评价候选合同
 
-`QwenQAText` 提供 Qwen-Plus 的 DashScope 同步文本接口，使用非思考模式和 JSON Object 输出，并在服务端严格校验结构、数值、重复键及有限数字。`qwen-qa-text-candidate` / `test-v1` 是历史档位的候选测试合同，绑定代码中的 `qa-text-candidate-v1` 系统 Prompt 及 SHA-256；这些档位尚未获得 VNext 正式业务确认，合同不在生产 Registry 中，不能作为正式评分标准。生产 Registry 仍无正式评分插件。
+`QwenQAText` 提供 Qwen-Plus 的 DashScope 同步文本接口，使用非思考模式和 JSON Object 输出，并在服务端严格校验结构、数值、重复键及有限数字。`qwen-qa-text-candidate` / `test-v1` 是测试 Registry 使用的历史候选合同，绑定 `qa-text-candidate-v1` 系统 Prompt 及 SHA-256。生产插件 `trial_2026 / 1.0.0` 使用已确认的 `qa-text-evaluation/1` 正式合同。
 
 测试 Registry 可显式声明同一 Submission 的 ASR 上游依赖及 `accepts_no_text=False`。题目版本、学段、题干、文字材料、参考答案、评分说明、图片是否存在、Prompt 版本与摘要、模型和请求参数均进入冻结输入；儿童识别文本和题目材料作为 User 数据，不作为系统指令。纯文本模型不会接收图片，也不应猜测图片内容。ASR 未完成或失败时下游等待；ASR 明确无文本时下游等待并记录 `ASR_NO_TEXT_NOT_ACCEPTED`，不生成零分。冻结合同或 Prompt 不可用时记录 `EVALUATION_CONTRACT_UNAVAILABLE`，不会替换为最新版本。
 
 模型和工作空间、地域、JSON 模式及温度由已发布计划固定，API Key 只从私有环境变量 `DASHSCOPE_API_KEY` 读取。一个领取对应一次外发，SDK 禁用自动重试；明确拒绝为 FAILED，返回内容不符合合同为 INVALID，超时及结果未知为 UNKNOWN。后续复核资格仍由冻结 ReviewPolicy 裁决。Worker 租约需要覆盖供应商请求超时。
 
-本次持续运行接入使用测试替身验证流程，模型评分质量仍需实测。只有明确授权一次可能收费的调用并配置合法密钥后，才可执行 `python -m app.evaluation.qa_text_smoke --region cn-beijing --workspace <WORKSPACE_ID> --confirm-paid-call`。该命令只使用人工虚构的题目和回答，不进入普通 pytest 或 CI，不输出 Prompt 或完整回答。正式档位、无可信文本的评价规则和生产评分插件仍待业务确认。
+历史候选流程使用测试替身验证，模型评分质量仍需实测。只有明确授权一次可能收费的调用并配置合法密钥后，才可执行 `python -m app.evaluation.qa_text_smoke --region cn-beijing --workspace <WORKSPACE_ID> --confirm-paid-call`。该命令只使用人工虚构的题目和回答，不进入普通 pytest 或 CI，不输出 Prompt 或完整回答。
 
 参考：[Qwen Chat API](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions)、[结构化输出](https://help.aliyun.com/zh/model-studio/qwen-structured-output)、[地域](https://help.aliyun.com/zh/model-studio/regions)。
 

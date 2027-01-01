@@ -33,6 +33,7 @@ from app.evaluation.speaking_text_execution_contract import (
 from app.evaluation.speaking_text_execution_contract import (
     valid_consumption as speaking_text_consumption,
 )
+from app.scoring.plugins.trial_2026.plugin import Trial2026
 
 
 class ScoringUnavailable(ValueError):
@@ -44,9 +45,6 @@ class ScoringPlugin(Protocol):
     implementation_version: str
     display_name: str
     selectable: bool
-
-    @property
-    def evaluation_requirements(self) -> Mapping[str, Sequence[Mapping[str, Any]]]: ...
 
     def score_task(self, task_context: Any, raw_evaluations: Any, submission_facts: Any) -> Any: ...
     def score_paper(self, paper_context: Any, task_scores: Any) -> Any: ...
@@ -109,9 +107,16 @@ class Registry:
                 or not callable(getattr(plugin, "score_paper", None))
             ):
                 raise ValueError("Invalid scoring plugin contract")
-            self._requirements[(plugin.plugin_id, plugin.implementation_version)] = json.dumps(
-                plugin.evaluation_requirements, allow_nan=False
-            )
+            if callable(getattr(plugin, "resolve_requirements", None)):
+                if (
+                    not callable(getattr(plugin, "matches_requirements", None))
+                    or not plugin.task_types
+                ):
+                    raise ValueError("Invalid per-entry scoring plugin contract")
+            else:
+                self._requirements[(plugin.plugin_id, plugin.implementation_version)] = json.dumps(
+                    plugin.evaluation_requirements, allow_nan=False
+                )
 
     def resolve(self, plugin_id: str, version: str) -> ScoringPlugin | None:
         return self._plugins.get((plugin_id, version))
@@ -124,7 +129,30 @@ class Registry:
         return requirements.get(task_type)
 
     def task_types_for(self, plugin_id: str, version: str) -> set[str]:
-        return set(json.loads(self._requirements[(plugin_id, version)]))
+        if (plugin_id, version) in self._requirements:
+            return set(json.loads(self._requirements[(plugin_id, version)]))
+        return set(self._plugins[(plugin_id, version)].task_types)
+
+    def requirements_for_publication(self, plugin_id, version, revision, session):
+        plugin = self._plugins[(plugin_id, version)]
+        resolve = getattr(plugin, "resolve_requirements", None)
+        if callable(resolve):
+            return resolve(revision, session)
+        return self.requirements_for(plugin_id, version, revision.task_type)
+
+    def matches_frozen_plan(
+        self, plugin_id, version, revision, requirements, *, publishing_inherited=False
+    ):
+        plugin = self.resolve(plugin_id, version)
+        if plugin is None or not self.valid_plan(revision.task_type, requirements):
+            return False
+        matches = getattr(plugin, "matches_requirements", None)
+        if callable(matches):
+            return matches(revision, requirements)
+        # Copying a historical static plan keeps its original declared sources.
+        return publishing_inherited or (
+            self.requirements_for(plugin_id, version, revision.task_type) == requirements
+        )
 
     def supports(self, task_type: str, requirement: Mapping[str, Any]) -> bool:
         if set(requirement) not in (
@@ -382,6 +410,7 @@ DIALOGUE_ACOUSTIC_CONTRACT = EvaluationContract(
 
 
 PRODUCTION_REGISTRY = Registry(
+    plugins=[Trial2026()],
     contracts=[
         QWEN_ASR_CONTRACT,
         ISE_REPETITION_CONTRACT,
@@ -399,5 +428,5 @@ PRODUCTION_REGISTRY = Registry(
             acoustic_parameters,
             speaking_consumption_validator=acoustic_consumption,
         ),
-    ]
+    ],
 )
