@@ -174,4 +174,13 @@ else:
 - 自动结果仅含 `score`、`base_score`、`is_correct`、`replay_count`、`excess_replay_count`、`replay_deduction`，保存为 JSON。整卷汇总读取结果中的 `score`。
 - 教师覆盖分接受 0～5 的有限 JSON 数值，布尔值与数字字符串无效。保留传入分值，直接生成 `{"score": override_value}`，无需按步长调整、舍入或再扣重听分。原自动结果及说明保留在自动评分记录，确认原分仍由复核基础设施处理。
 
-SCORING-01A 已实现结构校验和纯整卷算法。SCORING-01B1 已实现 Instruction 自动评分及教师覆盖分纯函数。其余题型单题评分和评测需求、生产插件注册、发布预检、初始结算及教师复核接入待完成。接入时需传入冻结学段和采用分，并核对教师评分 API 对 Instruction 解释字段的安全投影。
+### 10.3 Repetition 跟读题
+
+- 单题算法读取 `task_context.task_type = "repetition"`、唯一一条 ISE 原始评价和 Submission 的 `replay_playback_ids`。评价包装使用结算服务传入的 `requirement.source = "iflytek-ise"`、`requirement.version = "1"` 以及 `payload`。ISE 消费者使用冻结的 `TaskRevision.reference_answer`。
+- 仅在 `payload.is_rejected` 为 `false`、`payload.except_info` 为字符串 `"0"` 且 `payload.scores.total_score` 为 0～100 的有限 JSON 数值时计分。缺失、重复、来源或版本错误、拒识及异常评价均拒绝评分。合法零分参与计算。
+- 基础分为原始总分除以 20，再用 `Decimal` 和 `ROUND_HALF_UP` 保留两位小数。有效主动重听身份沿用 §10.2 的校验规则。第一次免费，从第二次开始每次扣 0.50 分，实际扣分以基础分为上限。自动分为基础分减实际扣分。
+- 自动结果保存 `score`、`ise_total_score`、`base_score`、`replay_count`、`excess_replay_count` 和 `replay_deduction`。ISE 的其他维度、XML 和发音明细留在原始评价。教师覆盖沿用 §10.2 的 0～5 有限 JSON 数值合同，采用分直接供整卷汇总。
+
+SCORING-01A 已实现整卷算法，SCORING-01B1／01B2 已实现 Instruction 和 Repetition 的自动评分与教师覆盖纯函数。现有 `iflytek-ise/1` 只支持 `read_sentence`。正式样卷同时有短词语和句子，生产插件注册前仍需支持 `read_word`，按冻结跟读目标选择评价类别并将其纳入冻结的 EvaluationPlan。
+
+其余题型评分及评测需求、生产插件注册、发布预检、初始结算及教师复核接入待完成。接入时需传入冻结学段和采用分，并核对教师评分 API 对单题解释字段的安全投影。
