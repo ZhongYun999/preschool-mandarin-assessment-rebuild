@@ -40,6 +40,7 @@ from app.scoring.worker import run_settlement_once
 from app.sessions.assessment_session import AssessmentSession
 from app.sessions.close_manifest import CloseManifest, CloseManifestEntry
 from app.sessions.submission import EvaluationIntent
+from app.workers import background
 
 pytest_plugins = ("test_assessment_http",)
 
@@ -313,6 +314,42 @@ def test_http_review_nonlinear_and_idempotency(db, client, flow):
     assert f["plugin"].calls == ["task", "task", "paper", "paper", "paper"]
     assert not run_settlement_once(db, registry=f["registry"])["completed"]
     assert f["adapter"].calls == 2
+
+
+def test_background_evaluation_and_settlement_reach_formal_result_after_review(db, client, flow):
+    f = flow(required=True, ratio=1)
+    processor = replace(
+        background.build_evaluation_worker(db),
+        registry=f["registry"],
+        adapters={("fake", "1"): f["adapter"]},
+    )
+    assert not background.settlement_once(db, registry=f["registry"])
+    assert f["plugin"].calls == []
+    assert processor.run_once()
+    assert f["adapter"].calls == 2
+    assert not background.settlement_once(db, registry=f["registry"])
+    assert count(db, PendingReview) == 2
+    for revision, (task, submission_id) in enumerate(
+        zip(f["tasks"], f["submissions"], strict=True)
+    ):
+        path = f"/teacher/sessions/{f['sid']}/reviews/{task['session_task_id']}/decisions"
+        response = client.post(
+            path,
+            headers=f["teacher"],
+            json={
+                "submission_id": submission_id,
+                "operation_id": f"review-{revision}",
+                "expected_revision": revision,
+                "action": "CONFIRM",
+                "override_value": None,
+            },
+        )
+        assert response.status_code == 200, response.text
+    assert count(db, FinalScoreResult) == 1
+    calls = list(f["plugin"].calls)
+    assert not replace(processor).run_once()
+    assert not background.settlement_once(db, registry=f["registry"])
+    assert f["plugin"].calls == calls == ["task", "task", "paper", "paper", "paper"]
 
 
 def test_recommendation_and_unknown(db, flow):

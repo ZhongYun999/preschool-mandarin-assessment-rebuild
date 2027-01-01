@@ -8,16 +8,18 @@ transaction. Adapters are supplied explicitly by the worker caller.
 
 import hashlib
 import json
+import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Protocol
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.evaluation.dashscope_diagnostic import ASROutcomeUnknown
@@ -37,6 +39,23 @@ from app.sessions.assessment_session import AssessmentSession, Attempt, SessionT
 from app.sessions.close_manifest import CloseManifest, CloseManifestEntry
 from app.sessions.submission import EvaluationIntent, Submission
 from app.taskbank.models import TaskRevision
+
+LOG = logging.getLogger(__name__)
+
+
+def in_session_scope(query, submission_id, scope):
+    return (
+        query.join(Submission, Submission.submission_id == submission_id)
+        .join(SessionTask, SessionTask.session_task_id == Submission.session_task_id)
+        .join(AssessmentSession, AssessmentSession.session_id == SessionTask.session_id)
+        .where(AssessmentSession.scope == scope)
+    )
+
+
+def job_contract():
+    return tuple_(
+        EvaluationJob.requirement["source"].astext, EvaluationJob.requirement["version"].astext
+    )
 
 
 @dataclass(frozen=True)
@@ -86,9 +105,9 @@ class Claim:
     derived_recording_store: RecordingStore | None = None
 
 
-def schedule(session: Session, *, limit: int | None = None) -> int:
+def schedule(session: Session, *, limit: int | None = None, scope: str | None = None) -> int:
     """Create at most one job per genuine, frozen intent in the caller transaction."""
-    rows = session.execute(
+    query = (
         select(EvaluationIntent, Submission, SessionTask, EvaluationPlan)
         .join(Submission, Submission.submission_id == EvaluationIntent.submission_id)
         .join(SessionTask, SessionTask.session_task_id == Submission.session_task_id)
@@ -96,7 +115,14 @@ def schedule(session: Session, *, limit: int | None = None) -> int:
         .where(EvaluationIntent.scheduled_at.is_(None))
         .order_by(EvaluationIntent.intent_id)
         .limit(limit)
-    ).all()
+    )
+    if scope is not None:
+        query = (
+            query.join(AssessmentSession, AssessmentSession.session_id == SessionTask.session_id)
+            .where(AssessmentSession.scope == scope)
+            .with_for_update(of=EvaluationIntent, skip_locked=True)
+        )
+    rows = session.execute(query).all()
     count = 0
     for intent, submission, task, plan in rows:
         if (
@@ -149,7 +175,7 @@ def schedule(session: Session, *, limit: int | None = None) -> int:
     return count
 
 
-def _lock_job_context(session: Session, job_id: UUID):
+def _lock_job_context(session: Session, job_id: UUID, *, scope: str | None = None):
     """Use the Session → SessionTask → Attempt → Job order used by redo and close."""
     identity = session.execute(
         select(
@@ -165,12 +191,16 @@ def _lock_job_context(session: Session, job_id: UUID):
     if identity is None:
         return None
     submission_id, task_id, attempt_id, session_id = identity
+    owner_query = select(AssessmentSession).where(AssessmentSession.session_id == session_id)
+    if scope is not None:
+        owner_query = owner_query.where(AssessmentSession.scope == scope)
     owner = session.scalar(
-        select(AssessmentSession)
-        .where(AssessmentSession.session_id == session_id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
+        owner_query.with_for_update(skip_locked=scope is not None).execution_options(
+            populate_existing=True
+        )
     )
+    if owner is None:
+        return None
     task = session.scalar(
         select(SessionTask)
         .where(SessionTask.session_task_id == task_id)
@@ -225,11 +255,12 @@ def _claim_job(
     lease: timedelta,
     recording_store: RecordingStore | None = None,
     derived_recording_store: RecordingStore | None = None,
+    scope: str | None = None,
 ) -> Claim | None:
     if not isinstance(lease, timedelta) or lease <= timedelta(0):
         raise ValueError("Lease must be positive")
     with Session(engine) as s, s.begin():
-        context = _lock_job_context(s, job_id)
+        context = _lock_job_context(s, job_id, scope=scope)
         if context is None:
             return None
         job, submission, current = context
@@ -365,6 +396,7 @@ def claim_job(
     lease: timedelta,
     recording_store: RecordingStore | None = None,
     derived_recording_store: RecordingStore | None = None,
+    scope: str | None = None,
 ) -> Claim | None:
     try:
         return _claim_job(
@@ -375,12 +407,13 @@ def claim_job(
             lease=lease,
             recording_store=recording_store,
             derived_recording_store=derived_recording_store,
+            scope=scope,
         )
     except InputIdentityConflict:
         # The failed claim rolled back. Preserve a non-sensitive diagnostic without
         # changing the frozen input, using the same session-to-job lock order.
         with Session(engine) as session, session.begin():
-            context = _lock_job_context(session, job_id)
+            context = _lock_job_context(session, job_id, scope=scope)
             if context is not None:
                 job, _, current = context
                 if current and job.status == "WAITING":
@@ -570,17 +603,22 @@ def execute_claim(engine: Engine, claim: Claim) -> bool:
     return _finish(engine, claim, status="READY", result=result)
 
 
-def recover_expired(session: Session, *, limit: int | None = None) -> int:
+def recover_expired(session: Session, *, limit: int | None = None, scope: str | None = None) -> int:
     """Requeue undispatched leases; preserve ambiguous external outcomes as UNKNOWN."""
-    jobs = session.scalars(
+    query = (
         select(EvaluationJob)
         .where(
             EvaluationJob.status == "RUNNING", EvaluationJob.lease_until <= func.clock_timestamp()
         )
         .order_by(EvaluationJob.lease_until, EvaluationJob.job_id)
         .limit(limit)
-        .with_for_update(skip_locked=True)
-        .execution_options(populate_existing=True)
+    )
+    if scope is not None:
+        query = in_session_scope(query, EvaluationJob.submission_id, scope)
+    jobs = session.scalars(
+        query.with_for_update(of=EvaluationJob, skip_locked=True).execution_options(
+            populate_existing=True
+        )
     ).all()
     for job in jobs:
         if job.dispatch_started_at is None or (
@@ -589,6 +627,8 @@ def recover_expired(session: Session, *, limit: int | None = None) -> int:
         ) == ("local-speaking-acoustic", "1"):
             job.status, job.error_code = "WAITING", None
             job.claim_token, job.lease_until = None, None
+            if scope is not None:
+                LOG.info("Evaluation lease job=%s status=WAITING", job.job_id)
             continue
         session.add(
             RawEvaluation(
@@ -605,6 +645,8 @@ def recover_expired(session: Session, *, limit: int | None = None) -> int:
         )
         job.status, job.error_code = "UNKNOWN", "LEASE_EXPIRED_OUTCOME_UNKNOWN"
         job.claim_token, job.lease_until = None, None
+        if scope is not None:
+            LOG.info("Evaluation lease job=%s status=UNKNOWN", job.job_id)
     session.flush()
     return len(jobs)
 
@@ -633,6 +675,9 @@ def run_once(
     batch_size: int,
     recording_store: RecordingStore | None = None,
     derived_recording_store: RecordingStore | None = None,
+    scope: str | None = None,
+    exclude_sources: tuple[tuple[str, str], ...] = (),
+    should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, int]:
     """Scan bounded persistent batches; no in-memory queue survives a call."""
     if not isinstance(batch_size, int) or isinstance(batch_size, bool) or batch_size <= 0:
@@ -640,17 +685,26 @@ def run_once(
     if not isinstance(lease, timedelta) or lease <= timedelta(0):
         raise ValueError("Lease must be positive")
     with Session(engine) as s, s.begin():
-        scheduled = schedule(s, limit=batch_size)
-        recovered = recover_expired(s, limit=batch_size)
+        scheduled = schedule(s, limit=batch_size, scope=scope)
+        recovered = recover_expired(s, limit=batch_size, scope=scope)
     with Session(engine) as s:
-        ids = s.scalars(
+        query = (
             select(EvaluationJob.job_id)
             .where(EvaluationJob.status == "WAITING")
             .order_by(EvaluationJob.last_checked_at, EvaluationJob.job_id)
             .limit(batch_size)
-        ).all()
+        )
+        if exclude_sources:
+            query = query.where(job_contract().not_in(exclude_sources))
+        if scope is not None:
+            query = in_session_scope(query, EvaluationJob.submission_id, scope).with_for_update(
+                of=AssessmentSession, skip_locked=True
+            )
+        ids = s.scalars(query).all()
     claimed = finished = 0
     for job_id in ids:
+        if should_stop is not None and should_stop():
+            break
         try:
             work = claim_job(
                 engine,
@@ -660,12 +714,17 @@ def run_once(
                 lease=lease,
                 recording_store=recording_store,
                 derived_recording_store=derived_recording_store,
+                scope=scope,
             )
         except InputIdentityConflict:
             continue
-        except Exception:  # noqa: BLE001 - isolate a job; never persist exception text
+        except Exception as exc:  # isolate a job without persisting exception text
+            if scope is not None:
+                if isinstance(exc, OperationalError):
+                    raise
+                LOG.error("Evaluation claim job=%s error=%s", job_id, type(exc).__name__)
             with Session(engine) as session, session.begin():
-                context = _lock_job_context(session, job_id)
+                context = _lock_job_context(session, job_id, scope=scope)
                 if context is not None:
                     job, _, current = context
                     if current and job.status == "WAITING":
@@ -676,9 +735,13 @@ def run_once(
             claimed += 1
             try:
                 finished += int(execute_claim(engine, work))
-            except Exception as exc:  # noqa: BLE001 - leave dispatched outcomes for UNKNOWN recovery
+            except Exception as exc:  # leave dispatched outcomes for UNKNOWN recovery
+                if scope is not None:
+                    if isinstance(exc, OperationalError):
+                        raise
+                    LOG.error("Evaluation execute job=%s error=%s", job_id, type(exc).__name__)
                 with Session(engine) as session, session.begin():
-                    context = _lock_job_context(session, job_id)
+                    context = _lock_job_context(session, job_id, scope=scope)
                     if context is not None:
                         job, _, current = context
                         if (
@@ -693,6 +756,14 @@ def run_once(
                                 if isinstance(exc, InputIdentityConflict)
                                 else "EVALUATION_PREPARATION_FAILED"
                             )
+            if scope is not None:
+                with Session(engine) as session:
+                    status, error = session.execute(
+                        select(EvaluationJob.status, EvaluationJob.error_code).where(
+                            EvaluationJob.job_id == job_id
+                        )
+                    ).one()
+                LOG.info("Evaluation job=%s status=%s error=%s", job_id, status, error or "-")
     return {
         "scheduled": scheduled,
         "recovered": recovered,
