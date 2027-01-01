@@ -100,7 +100,10 @@ def valid_payload(payload):
         or not valid_metrics(payload["metrics"])
     ):
         return False
-    evidence = payload["audio_evidence"]
+    return valid_audio_evidence(payload["audio_evidence"])
+
+
+def valid_audio_evidence(evidence):
     return (
         isinstance(evidence, dict)
         and set(evidence)

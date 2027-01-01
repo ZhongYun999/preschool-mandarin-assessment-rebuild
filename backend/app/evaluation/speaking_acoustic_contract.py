@@ -1,10 +1,8 @@
 """Frozen, full-submission acoustic measurement contract, independent of ASR."""
 
-import math
-
 from app.evaluation.speaking_asr_contract import valid_consumption as valid_audio_consumption
 from app.media.audio_normalization import AudioSpec
-from app.media.pcm_energy import mean_active_frame_dbfs
+from app.media.pcm_energy import mean_active_frame_dbfs, valid_energy_stats
 
 SOURCE = "local-speaking-acoustic"
 VERSION = "1"
@@ -87,35 +85,6 @@ def aggregate_v2(segments):
     }
 
 
-def _valid_stats(segment, params):
-    total = segment["total_samples"]
-    active = segment["active_samples"]
-    frames = segment["active_frames"]
-    rms_sum = segment["active_frame_rms_sum"]
-    gaps = segment["internal_long_low_energy_gap_count"]
-    if (
-        any(type(value) is not int for value in (total, active, frames, gaps))
-        or total <= 0
-        or not 0 <= active <= total
-        or not 0 <= gaps * params["long_gap_samples"] <= total - active
-        or type(rms_sum) not in (int, float)
-        or not math.isfinite(rms_sum)
-    ):
-        return False
-    if not frames:
-        return active == gaps == rms_sum == 0
-    window = params["frame_samples"]
-    tail = total % window
-    threshold = params["active_rms_ratio"] * 32768
-    rms = rms_sum / frames
-    return (
-        frames > gaps
-        and (active == frames * window or (tail > 0 and active == (frames - 1) * window + tail))
-        and (rms >= threshold or math.isclose(rms, threshold, rel_tol=1e-9))
-        and rms <= 32768
-    )
-
-
 def valid_v2_payload(payload, requirement, source, consumption):
     """Validate v2 metrics and their linkage to the frozen full-segment consumption."""
     try:
@@ -155,7 +124,7 @@ def valid_v2_payload(payload, requirement, source, consumption):
                 or type(segment["position"]) is not int
                 or segment["original_sha256"] != original["sha256"]
                 or segment["input_sha256"] != item["sha256"]
-                or not _valid_stats(segment, requirement["parameters"])
+                or not valid_energy_stats(segment, requirement["parameters"])
             ):
                 return False
 
