@@ -5,6 +5,8 @@ from decimal import ROUND_HALF_UP, Context, Decimal, localcontext
 
 from app.evaluation import (
     asr_contract,
+    dialogue_acoustic_contract,
+    dialogue_text_contract,
     qa_acoustic_contract,
     qa_formal_text_contract,
     speaking_acoustic_contract,
@@ -348,4 +350,171 @@ def apply_speaking_override(
 ) -> dict[str, int | float]:
     if task_context.get("task_type") != "speaking":
         raise ValueError("task_type 须为 speaking")
+    return _override_score(override_value)
+
+
+def _dialogue_inputs(task_context, facts, raw_evaluations):
+    if not isinstance(raw_evaluations, Sequence) or len(raw_evaluations) != 2:
+        raise ValueError("Dialogue 须提供文本和声学评价各一条")
+    by_source = {}
+    for evaluation in raw_evaluations:
+        requirement = evaluation.get("requirement") if isinstance(evaluation, Mapping) else None
+        if (
+            not isinstance(requirement, dict)
+            or requirement.get("version") != "1"
+            or requirement.get("source")
+            not in (dialogue_text_contract.SOURCE, dialogue_acoustic_contract.SOURCE)
+            or requirement["source"] in by_source
+        ):
+            raise ValueError("Dialogue 评价来源或版本不合法，或来源重复")
+        by_source[requirement["source"]] = evaluation
+
+    text = by_source[dialogue_text_contract.SOURCE]
+    acoustic = by_source[dialogue_acoustic_contract.SOURCE]
+    turns = facts.get("turns")
+    target = facts.get("target_rounds")
+    if (
+        facts.get("schema") != "dialogue-input-v1"
+        or type(target) is not int
+        or target <= 0
+        or target != task_context.get("target_rounds")
+        or not isinstance(turns, list)
+        or len(turns) != target
+    ):
+        raise ValueError("Dialogue 冻结轮数不合法")
+
+    try:
+        text_refs, acoustic_refs = text["input_refs"], acoustic["input_refs"]
+        for field in ("submission_id", "paper_entry_id", "task_revision_id"):
+            value = text_refs[field]
+            if not isinstance(value, str) or not value.strip() or acoustic_refs[field] != value:
+                raise ValueError("Dialogue 两类评价未绑定同一提交")
+            if field != "submission_id" and (facts[field] != value or task_context[field] != value):
+                raise ValueError("Dialogue 评价与冻结题目不一致")
+        text_input, acoustic_input = text_refs["dependencies"], acoustic_refs["dependencies"]
+        identities = text_input["turns"]
+        if (
+            not isinstance(text_input["attempt_id"], str)
+            or not text_input["attempt_id"].strip()
+            or text_input["attempt_id"] != acoustic_input["attempt_id"]
+            or not isinstance(identities, list)
+            or len(identities) != target
+            or identities != acoustic_input["turns"]
+        ):
+            raise ValueError("Dialogue 评价未覆盖同一组冻结轮次")
+        for position, (turn, identity) in enumerate(zip(turns, identities, strict=True), 1):
+            if (
+                type(turn["position"]) is not int
+                or turn["position"] != position
+                or type(identity["position"]) is not int
+                or identity["position"] != position
+                or any(
+                    identity[field] != turn[field]
+                    for field in ("turn_id", "recording_id", "sha256", "media_type")
+                )
+                or identity["asr_evidence_id"] != turn["asr"]["evidence_id"]
+            ):
+                raise ValueError("Dialogue 冻结录音或 ASR 身份不一致")
+        for field in ("turn_id", "recording_id", "asr_evidence_id"):
+            values = [identity[field] for identity in identities]
+            if (
+                any(not isinstance(value, str) or not value.strip() for value in values)
+                or len(set(values)) != target
+            ):
+                raise ValueError("Dialogue 冻结轮次、录音及 ASR 身份须唯一")
+        text_payload = text["payload"]
+        bands = text_payload["evaluation"]
+        text_params = text["requirement"]["parameters"]
+        if (
+            not dialogue_text_contract.valid_parameters(text_params)
+            or text_payload["contract"] != {"source": dialogue_text_contract.SOURCE, "version": "1"}
+            or any(text_payload.get(key) != value for key, value in text_params.items())
+            or not dialogue_text_contract.valid_result(bands)
+            or not any(turn["asr"]["semantic"] == "TRANSCRIBED" for turn in turns)
+        ):
+            raise ValueError("Dialogue 文本评价不合法或没有可用转写")
+        if not dialogue_acoustic_contract.valid_payload(
+            acoustic["payload"], acoustic["requirement"]["parameters"], identities
+        ):
+            raise ValueError("Dialogue 声学评价或录音身份不合法")
+        return bands, acoustic["payload"]["turns"]
+    except (KeyError, TypeError) as exc:
+        raise ValueError("Dialogue 评价或冻结事实缺失") from exc
+
+
+def _dialogue_replay_details(facts):
+    turns = facts["turns"]
+    initial_ids = [turn.get("initial_playback_id") for turn in turns]
+    guide = facts.get("guide_playback_id")
+    if guide is not None:
+        initial_ids.append(guide)
+    if any(not isinstance(value, str) or not value.strip() for value in initial_ids):
+        raise ValueError("Dialogue 首播或 GUIDE 身份不合法")
+    seen = set(initial_ids)
+    details = []
+    for turn in turns:
+        count, excess = _replay_counts(turn)
+        if type(turn.get("replay_count")) is not int or count != turn["replay_count"]:
+            raise ValueError("Dialogue 每轮重听计数须与冻结列表一致")
+        ids = turn["replay_playback_ids"]
+        if not seen.isdisjoint(ids):
+            raise ValueError("Dialogue 重听身份与其他轮次、首播或 GUIDE 重复")
+        seen.update(ids)
+        details.append(
+            {
+                "position": turn["position"],
+                "replay_count": count,
+                "excess_replay_count": excess,
+            }
+        )
+    total = facts.get("replay_count")
+    if type(total) is not int or total != sum(turn["replay_count"] for turn in details):
+        raise ValueError("Dialogue 总重听计数须与各轮冻结计数一致")
+    return details
+
+
+def score_dialogue(
+    task_context: Mapping[str, object],
+    raw_evaluations: Sequence[Mapping[str, object]],
+    submission_facts: Mapping[str, object],
+) -> dict[str, object]:
+    """Use full-turn text and acoustic evidence, then apply per-turn replay deductions."""
+    if task_context.get("task_type") != "dialogue":
+        raise ValueError("task_type 须为 dialogue")
+    bands, acoustic_turns = _dialogue_inputs(task_context, submission_facts, raw_evaluations)
+    replay_details = _dialogue_replay_details(submission_facts)
+    total_excess = sum(turn["excess_replay_count"] for turn in replay_details)
+    weighted_quarters = weight_total = 0
+    for turn in acoustic_turns:
+        short, count = qa_acoustic_contract.diagnostic_conditions(turn["metrics"])
+        weight = max(turn["stats"]["active_samples"], 4000)
+        weighted_quarters += (1 if short else 4 - count) * weight
+        weight_total += weight
+    # Round the weighted quarter count to the nearest integer, with ties upward.
+    quarters = (2 * weighted_quarters + weight_total) // (2 * weight_total)
+    with localcontext(Context(prec=28)):
+        speech = Decimal("0.25") * quarters
+        dimensions = {key: bands[key] for key in dialogue_text_contract.BANDS}
+        base = speech + sum(Decimal(str(value)) for value in dimensions.values())
+        applied = min(base, Decimal("0.5") * total_excess)
+        score = base - applied
+    return {
+        "score": float(score),
+        "base_score": float(base),
+        "dimensions": {**dimensions, "speech_clarity_fluency_score": float(speech)},
+        "replay_deduction": {
+            "turns": replay_details,
+            "total_excess_replay_count": total_excess,
+            "applied_deduction": float(applied),
+        },
+    }
+
+
+def apply_dialogue_override(
+    task_context: Mapping[str, object],
+    _automatic: Mapping[str, object],
+    override_value: object,
+) -> dict[str, int | float]:
+    if task_context.get("task_type") != "dialogue":
+        raise ValueError("task_type 须为 dialogue")
     return _override_score(override_value)

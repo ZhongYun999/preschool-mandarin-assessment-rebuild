@@ -53,3 +53,45 @@ def measure_internal_energy(stream, params):
 
 def mean_active_frame_dbfs(rms_sum, active_frames):
     return 20 * math.log10(rms_sum / active_frames / 32768) if active_frames else None
+
+
+def energy_metrics(stats):
+    frames, active = stats["total_samples"], stats["active_samples"]
+    return {
+        "audio_duration_seconds": frames / 16000,
+        "energy_active_duration_seconds": active / 16000,
+        "energy_active_ratio": active / frames,
+        "mean_active_frame_rms_dbfs": mean_active_frame_dbfs(
+            stats["active_frame_rms_sum"], stats["active_frames"]
+        ),
+        "internal_long_low_energy_gap_count": stats["internal_long_low_energy_gap_count"],
+    }
+
+
+def valid_energy_stats(segment, params):
+    total = segment["total_samples"]
+    active = segment["active_samples"]
+    frames = segment["active_frames"]
+    rms_sum = segment["active_frame_rms_sum"]
+    gaps = segment["internal_long_low_energy_gap_count"]
+    if (
+        any(type(value) is not int for value in (total, active, frames, gaps))
+        or total <= 0
+        or not 0 <= active <= total
+        or not 0 <= gaps * params["long_gap_samples"] <= total - active
+        or type(rms_sum) not in (int, float)
+        or not math.isfinite(rms_sum)
+    ):
+        return False
+    if not frames:
+        return active == gaps == rms_sum == 0
+    window = params["frame_samples"]
+    tail = total % window
+    threshold = params["active_rms_ratio"] * 32768
+    rms = rms_sum / frames
+    return (
+        frames > gaps
+        and (active == frames * window or (tail > 0 and active == (frames - 1) * window + tail))
+        and (rms >= threshold or math.isclose(rms, threshold, rel_tol=1e-9))
+        and rms <= 32768
+    )

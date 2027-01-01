@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.database import create_database_engine
 from app.evaluation import (
     asr_contract,
+    dialogue_acoustic_contract,
     dialogue_text_contract,
     iflytek_ise,
     qa_acoustic_contract,
@@ -28,6 +29,7 @@ from app.evaluation import (
     worker,
 )
 from app.evaluation.dashscope_asr import DashScopeASR
+from app.evaluation.dialogue_acoustic import DialogueAcoustic
 from app.evaluation.dialogue_text_providers import DynamicDialogueText
 from app.evaluation.models import EvaluationJob
 from app.evaluation.qa_acoustic import QaAcoustic
@@ -182,6 +184,10 @@ def build_evaluation_worker(engine) -> EvaluationWorker:
             (asr_contract.SOURCE, asr_contract.VERSION): DashScopeASR(recordings, derived, tools),
             (qa_formal_text_contract.SOURCE, qa_formal_text_contract.VERSION): DynamicQAText(),
             (dialogue_text_contract.SOURCE, dialogue_text_contract.VERSION): DynamicDialogueText(),
+            (
+                dialogue_acoustic_contract.SOURCE,
+                dialogue_acoustic_contract.VERSION,
+            ): DialogueAcoustic(recordings, derived, tools),
             (qa_acoustic_contract.SOURCE, qa_acoustic_contract.VERSION): QaAcoustic(
                 recordings, derived, tools
             ),
