@@ -4,6 +4,7 @@ External calls occur only after an explicit worker invocation and outside DB tra
 """
 
 import argparse
+import logging
 from dataclasses import dataclass
 from datetime import timedelta
 from uuid import UUID, uuid4
@@ -19,6 +20,7 @@ from app.media.audio_inspection import AudioTools
 from app.media.recording import Recording
 from app.media.recording_store import RecordingStore
 from app.sessions.assessment_session import AssessmentSession, Attempt, SessionTask
+from app.task_types.interaction_query import current_interaction
 from app.task_types.speaking import SpeakingSegment
 from app.task_types.speaking_asr import SpeakingASR
 
@@ -31,7 +33,7 @@ class Claim:
     recording: dict
 
 
-def claim(engine, operation_id, requirement, lease=timedelta(minutes=5)):
+def claim(engine, operation_id, requirement, lease=timedelta(minutes=5), *, scope=None):
     if lease <= timedelta(0):
         raise ValueError("Lease must be positive")
     if (
@@ -59,11 +61,12 @@ def claim(engine, operation_id, requirement, lease=timedelta(minutes=5)):
         if identity is None or identity[0] != identity[1]:
             return None
         _, _, task_id, session_id = identity
-        owner = s.scalar(
-            select(AssessmentSession)
-            .where(AssessmentSession.session_id == session_id)
-            .with_for_update()
-        )
+        owner_query = select(AssessmentSession).where(AssessmentSession.session_id == session_id)
+        if scope is not None:
+            owner_query = owner_query.where(AssessmentSession.scope == scope)
+        owner = s.scalar(owner_query.with_for_update(skip_locked=scope is not None))
+        if owner is None:
+            return None
         task = s.scalar(
             select(SessionTask).where(SessionTask.session_task_id == task_id).with_for_update()
         )
@@ -90,7 +93,10 @@ def claim(engine, operation_id, requirement, lease=timedelta(minutes=5)):
             job.status, job.error_code = "FAILED", "INPUT_IDENTITY_MISMATCH"
             return None
         if job.contract is not None and job.contract != requirement:
-            raise ValueError("Recognition contract differs from frozen contract")
+            if scope is None:
+                raise ValueError("Recognition contract differs from frozen contract")
+            # The process default config is for first claims. Recovery uses the saved contract.
+            requirement = job.contract
         now = s.scalar(select(func.clock_timestamp()))
         token = uuid4()
         job.contract, job.status, job.claim_token, job.lease_until = (
@@ -241,17 +247,24 @@ def execute(engine, work, adapter):
         return True
 
 
-def recover_expired(session):
+def recover_expired(session, *, scope=None):
     now = session.scalar(select(func.clock_timestamp()))
-    jobs = session.scalars(
-        select(SpeakingASR)
-        .where(SpeakingASR.status == "RUNNING", SpeakingASR.lease_until <= now)
-        .with_for_update(skip_locked=True)
-    ).all()
+    query = select(SpeakingASR).where(
+        SpeakingASR.status == "RUNNING", SpeakingASR.lease_until <= now
+    )
+    if scope is not None:
+        query = current_interaction(query, SpeakingASR.attempt_id, scope)
+    jobs = session.scalars(query.with_for_update(skip_locked=True)).all()
     for job in jobs:
         job.status = "UNKNOWN" if job.dispatched_at else "WAITING"
         job.error_code = "LEASE_EXPIRED_OUTCOME_UNKNOWN" if job.dispatched_at else None
         job.claim_token, job.lease_until = None, None
+        if scope is not None:
+            logging.getLogger(__name__).info(
+                "Speaking ASR operation=%s status=%s reason=expired_lease",
+                job.operation_id,
+                job.status,
+            )
     return len(jobs)
 
 

@@ -30,6 +30,8 @@ from app.papers.paper import EvaluationPlan, Paper, PaperEntry
 from app.scoring.registry import PRODUCTION_REGISTRY, Registry
 from app.taskbank.models import TaskRevision
 
+TEACHER_MANAGEMENT_SCOPE = "teacher-management"
+
 
 class AssessmentSession(Base):
     __tablename__ = "assessment_sessions"

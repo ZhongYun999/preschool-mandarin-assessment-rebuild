@@ -29,14 +29,17 @@ pytest_plugins = ("test_teacher_api",)
 
 
 class Api:
-    def __init__(self, db, client, flow):
+    def __init__(self, db, client, flow, *, scope="trusted-caller"):
         self.db = db
         self.client = client
         self.flow = flow
         with Session(db) as s, s.begin():
             paper = s.get(AssessmentSession, flow.task["session_id"]).paper_id
             self.sid = create(
-                s, (paper, None, None, None, registry(), flow.audio), request=str(uuid4())
+                s,
+                (paper, None, None, None, registry(), flow.audio),
+                request=str(uuid4()),
+                scope=scope,
             ).session_id
             self.tid = ordered_tasks(s, self.sid)[0].session_task_id
         self.headers = access(issue(client, self.sid))

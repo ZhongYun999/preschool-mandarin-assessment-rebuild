@@ -58,7 +58,7 @@ def _release(row):
     row.claim_token = row.lease_until = row.dispatched_at = None
 
 
-def claim(engine, attempt_id=None, *, lease=timedelta(minutes=5)):
+def claim(engine, attempt_id=None, *, scope=None, lease=timedelta(minutes=5)):
     """一次仅占用一个当前操作。已发送的过期租约不再自动派发。"""
     if lease <= timedelta(0):
         raise ValueError("Invalid lease")
@@ -82,6 +82,8 @@ def claim(engine, attempt_id=None, *, lease=timedelta(minutes=5)):
     )
     if attempt_id is not None:
         query = query.where(Attempt.attempt_id == attempt_id)
+    if scope is not None:
+        query = query.where(AssessmentSession.scope == scope)
     after = None
     while True:
         with Session(engine) as db, db.begin():
@@ -116,6 +118,11 @@ def claim(engine, attempt_id=None, *, lease=timedelta(minutes=5)):
             if row.dispatched_at:
                 _release(row)
                 repo.failed(token, UNKNOWN)
+                logging.getLogger(__name__).warning(
+                    "Dialogue %s attempt=%s status=UNKNOWN reason=expired_dispatch",
+                    token.step.value,
+                    aid,
+                )
                 continue
             row.claim_token = uuid4()
             row.lease_until = now + lease

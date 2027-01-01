@@ -86,11 +86,23 @@ DashScope 固定音频 Worker 使用私有环境变量 `DASHSCOPE_API_KEY`，启
 
 `app.evaluation.worker.run_once()` 执行一轮有界调度，调用方需提供数据库 engine、评价合同 Registry、适配器映射、租约时长和批次大小，并按部署需要重复调用。当前没有生产评价适配器；空映射不会产生成功评价。已被重做取代且尚未跨过外发边界的作业会标记为 `SKIPPED`；跨过外发边界后的旧调用可能仍产生费用并保留历史结果。外呼结果不明的作业必须显式授权后才可重试。
 
-Speaking 过程识别与正式 Submission 评价独立：保存 Segment 后原子创建过程识别操作，Session 状态中返回操作身份与识别状态。当前没有常驻过程 ASR 调度器；部署方可在 `backend` 目录显式执行 `python -m app.task_types.speaking_asr_worker <operation_id> --region <region> --workspace <workspace>`。该命令会使用私有环境变量 `DASHSCOPE_API_KEY` 并可能产生费用，运行前须获得相应授权；本任务测试只使用离线替身。每次执行最多外发一次，不自动重试。租约过期但未跨外发边界可重新领取，跨过边界后保守记为 UNKNOWN。FAILED 可通过 Session 授权的 `POST /assessment/sessions/{session_id}/tasks/{task_id}/segments/{segment_id}/asr/retry` 明确恢复，JSON 包含 `attempt_id`、稳定 `request_id`、查询返回的 `expected_attempts`；UNKNOWN 还须明确传 `accept_unknown: true`。恢复后仍须执行 Worker，刷新页面不会自动重试或调用供应商。真实 Qwen 空文本目前缺少已确认的无语音语义，不作为 Checkpoint B；需供应商合同核实后再映射。
+## 实时作答 Worker
 
-Speaking 主动求助使用 `POST /assessment/sessions/{session_id}/tasks/{task_id}/help-requests`，请求包含 `attempt_id` 与稳定 `request_id`。操作保存当前 Segment/ASR 输入前沿，成功生成文本仅到 Checkpoint C，仍等待后续语音交付。过程不自动发起模型请求；部署方明确授权后，在 `backend` 目录使用 `python -m app.task_types.speaking_guidance_worker <help_request_id> --region <region> --workspace <workspace> --model <model>` 执行一次。`SPEAKING_GUIDANCE_PROMPT_FILE` 指向私有 UTF-8 系统 Prompt 文件，每次执行读取当前内容并记录摘要；`DASHSCOPE_API_KEY` 仅由后端读取。执行历史保留尝试身份、结果及 Prompt 摘要，不保存完整 Prompt。Worker 不自动重发，超时或外发后崩溃以 UNKNOWN 保留；恢复端点为 `/help-requests/{help_id}/retry`，包含 `attempt_id`、稳定 `request_id`、`expected_attempts`，UNKNOWN 必须明确 `accept_unknown: true`。确认最终失败后可使用 `/help-requests/{help_id}/void` 作废并解除占用；UNKNOWN 作废同样需要明确确认。缺失 Prompt 或无效本地配置会记录可恢复的配置故障，不伪造模型结果。
+在 `backend` 目录、与 FastAPI 使用相同的后端环境时，单独启动 `python -m app.workers.interaction`。Worker 自动处理教师正式场次中的 Dialogue 逐轮 ASR、追问及 TTS，以及 Speaking 的过程 ASR、儿童主动求助文本及引导音频。每个进程按类别轮流处理，空闲时等待 1 秒。在不同进程中重复运行同一命令，可以并发推进独立场次。按 Ctrl+C 或发送 SIGTERM 正常停止，已开始的操作完成后退出，再次启动从数据库断点继续。FastAPI 可独立启动、停止及重启。
 
-Checkpoint C 后生成独立的引导音频操作，Session 状态返回其 `audio_id`。部署方获得调用授权后，可在 `backend` 目录执行 `python -m app.task_types.speaking_tts_worker <audio_id> --config-json '<JSON>'`；JSON 明确提供 `provider`、`model`、`voice`、`version`、`speed`、`format`、`sample_rate` 及所需 `region`/`workspace`，不得包含凭据。CosyVoice 适配器要求 `provider` 为 `dashscope`、`version` 为 `cosyvoice-sdk-v2`、格式为 `wav`，API Key 仅从后端私有环境读取。该命令可能产生费用，本轮测试没有外呼。失败可通过 `/help-requests/{help_id}/audio/retry` 显式恢复，参数为 `attempt_id`、`request_id`、`expected_attempts`，UNKNOWN 额外要求 `accept_unknown: true`；恢复后仍须显式运行 Worker。音频就绪不代表已交付：客户端须使用公共 Playback 的 `GUIDANCE` 及对应 `help_request_id` 创建播放，并以相同 Playback 身份确认完整播放，服务端在同一事务中形成 Checkpoint D。实际播放失败后使用原播放身份创建 `TECHNICAL_RETRY`，复用原音频。
+- 所有实例和 FastAPI 使用相同的 `DATABASE_URL`、`RECORDING_ROOT` 和 `FIXED_AUDIO_ROOT`。派生音频默认保存在录音根目录下的 `interaction-derived`，可通过 `INTERACTION_DERIVED_AUDIO_ROOT` 指向各实例可访问的私有目录。安装 FFmpeg 和 FFprobe。
+- Qwen 过程 ASR 和 Speaking 求助使用私有 `DASHSCOPE_API_KEY`、`DASHSCOPE_REGION`、`DASHSCOPE_WORKSPACE`。Speaking 求助还需要 `SPEAKING_GUIDANCE_MODEL`。Dialogue 追问由现有教师端全局 LLM 配置选择 Qwen 或 DeepSeek，Worker 使用相同的 `VNEXT_LLM_PROVIDER_ENCRYPTION_KEY` 读取已配置的凭据。
+- `DIALOGUE_PROMPT_FILE` 和 `SPEAKING_GUIDANCE_PROMPT_FILE` 指向私有 UTF-8 文件。每次新生成操作读取当前 Prompt。两类动态 TTS 都使用 `INTERACTION_TTS_CONFIG_JSON`，包含 CosyVoice 的供应商、模型、音色、版本、语速、WAV 格式和采样率，地域及工作空间默认沿用上述 DashScope 设置。配置示例见 `backend/.env.example`。
+- 未外发的过期租约可重新领取。外发结果不确定时标记 `UNKNOWN`，通过既有题型重试接口显式确认后才能重试。已保存的引导音频可从保存断点继续。Dialogue 保留其已有自动技术重试预算。作答 API 提供状态和人工恢复入口，刷新页面不会重发供应商请求。音频就绪后，客户端仍须完成公共 Playback 回执。
+- 指定 ID 的原命令可用于受控的单操作执行。正式自动扫描限 `teacher-management` 场次。提交后正式评价、评分和结算走各自独立入口。
+
+### Speaking 作答接口
+
+Speaking 过程识别与正式 Submission 评价独立。保存 Segment 后原子创建过程识别操作，Session 状态返回识别身份和状态。失败可通过 `POST /assessment/sessions/{session_id}/tasks/{task_id}/segments/{segment_id}/asr/retry` 恢复。真实 Qwen 空转写目前缺少已确认的无语音语义，不能作为 Checkpoint B。
+
+Speaking 主动求助使用 `POST /assessment/sessions/{session_id}/tasks/{task_id}/help-requests`，传入 `attempt_id` 和稳定的 `request_id`。操作保存当前 Segment/ASR 输入前沿，生成文本后达到 Checkpoint C，随后准备引导音频。文本和音频失败分别通过 `/help-requests/{help_id}/retry` 和 `/help-requests/{help_id}/audio/retry` 恢复。重试传入 `attempt_id`、`request_id`、查询返回的 `expected_attempts`，UNKNOWN 还须传入 `accept_unknown: true`。确认失败后，可按既有条件通过 `/help-requests/{help_id}/void` 作废并解除占用。
+
+引导音频就绪后，客户端使用公共 Playback 的 `GUIDANCE` 及对应 `help_request_id` 创建播放，并以同一 Playback 身份确认完整播放，服务端在同一事务中形成 Checkpoint D。实际播放失败后，可使用原播放身份创建 `TECHNICAL_RETRY` 并复用已生成的音频。
 
 Speaking 主动重播使用公共 Playback 的 `USER_REPLAY` 和稳定 `request_id`，无需客户端指定音频：服务端选择本 Attempt 最近成功交付的引导；没有引导时选择发布的初始题音。失败后可使用 `TECHNICAL_RETRY` 的 `retry_of_id` 指向原始重播并复用其音频。Session 状态提供当前目标、可用性、活动重播及从完整交付事实推导的 `replay_count`；首次交付、失败及技术重试不会单独增加计数。
 

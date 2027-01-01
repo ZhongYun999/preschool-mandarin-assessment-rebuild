@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from app.database import create_database_engine
 from app.evaluation.qwen_qa_text import _failure, _invalid_number, _unique_object
 from app.evaluation.worker import KnownFailure
 from app.sessions.assessment_session import AssessmentSession, Attempt, SessionTask
+from app.task_types.interaction_query import current_interaction
 from app.task_types.speaking_guidance import GuidanceAudio, SpeakingHelpRequest
 from app.taskbank.models import TaskRevision
 
@@ -30,7 +32,7 @@ class Claim:
     context: dict
 
 
-def _locks(s, help_id):
+def _locks(s, help_id, *, scope=None):
     identity = s.execute(
         select(SpeakingHelpRequest.attempt_id, Attempt.session_task_id, SessionTask.session_id)
         .join(Attempt, Attempt.attempt_id == SpeakingHelpRequest.attempt_id)
@@ -39,11 +41,14 @@ def _locks(s, help_id):
     ).one_or_none()
     if identity is None:
         return None
-    owner = s.scalar(
-        select(AssessmentSession)
-        .where(AssessmentSession.session_id == identity.session_id)
-        .with_for_update()
+    owner_query = select(AssessmentSession).where(
+        AssessmentSession.session_id == identity.session_id
     )
+    if scope is not None:
+        owner_query = owner_query.where(AssessmentSession.scope == scope)
+    owner = s.scalar(owner_query.with_for_update(skip_locked=scope is not None))
+    if owner is None:
+        return None
     task = s.scalar(
         select(SessionTask)
         .where(SessionTask.session_task_id == identity.session_task_id)
@@ -60,7 +65,7 @@ def _locks(s, help_id):
     return owner, task, attempt, job
 
 
-def claim(engine, help_id, *, prompt, contract, lease=timedelta(minutes=5)):
+def claim(engine, help_id, *, prompt, contract, lease=timedelta(minutes=5), scope=None):
     if (
         not isinstance(prompt, str)
         or not prompt.strip()
@@ -71,7 +76,7 @@ def claim(engine, help_id, *, prompt, contract, lease=timedelta(minutes=5)):
     ):
         raise ValueError("Invalid guidance configuration")
     with Session(engine) as s, s.begin():
-        locked = _locks(s, help_id)
+        locked = _locks(s, help_id, scope=scope)
         if locked is None:
             return None
         owner, task, attempt, job = locked
@@ -221,13 +226,14 @@ def execute(engine, work, adapter):
         return True
 
 
-def recover_expired(session):
+def recover_expired(session, *, scope=None):
     now = session.scalar(select(func.clock_timestamp()))
-    jobs = session.scalars(
-        select(SpeakingHelpRequest)
-        .where(SpeakingHelpRequest.status == "RUNNING", SpeakingHelpRequest.lease_until <= now)
-        .with_for_update(skip_locked=True)
-    ).all()
+    query = select(SpeakingHelpRequest).where(
+        SpeakingHelpRequest.status == "RUNNING", SpeakingHelpRequest.lease_until <= now
+    )
+    if scope is not None:
+        query = current_interaction(query, SpeakingHelpRequest.attempt_id, scope)
+    jobs = session.scalars(query.with_for_update(skip_locked=True)).all()
     for job in jobs:
         job.status = "UNKNOWN" if job.dispatched_at else "WAITING"
         job.error_code = "LEASE_EXPIRED_OUTCOME_UNKNOWN" if job.dispatched_at else None
@@ -243,13 +249,19 @@ def recover_expired(session):
             },
         ]
         job.claim_token, job.lease_until = None, None
+        if scope is not None:
+            logging.getLogger(__name__).info(
+                "Speaking guidance request=%s status=%s reason=expired_lease",
+                job.help_request_id,
+                job.status,
+            )
     return len(jobs)
 
 
-def fail_configuration(engine, help_id):
+def fail_configuration(engine, help_id, *, scope=None):
     """Record a definite local configuration failure without an external call."""
     with Session(engine) as s, s.begin():
-        locked = _locks(s, help_id)
+        locked = _locks(s, help_id, scope=scope)
         if locked is None:
             return False
         owner, task, attempt, job = locked

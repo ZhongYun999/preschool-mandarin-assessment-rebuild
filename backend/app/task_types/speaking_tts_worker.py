@@ -17,7 +17,7 @@ from app.task_types.speaking_guidance import GuidanceAudio
 from app.task_types.speaking_guidance_worker import _locks
 
 
-def run_audio(engine, audio_id, store, synthesizer, config):
+def run_audio(engine, audio_id, store, synthesizer, config, *, scope=None):
     config = validate_config(config)
     with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as lock:
         schema = lock.scalar(text("SELECT current_schema()"))
@@ -33,7 +33,7 @@ def run_audio(engine, audio_id, store, synthesizer, config):
                 audio = db.get(GuidanceAudio, audio_id)
                 if audio is None:
                     return "not_found"
-                locked = _locks(db, audio.help_request_id)
+                locked = _locks(db, audio.help_request_id, scope=scope)
                 if locked is None:
                     return "not_found"
                 owner, task, attempt, help_request = locked
@@ -43,6 +43,14 @@ def run_audio(engine, audio_id, store, synthesizer, config):
                     .with_for_update()
                     .execution_options(populate_existing=True)
                 )
+                current = (
+                    owner.status == "IN_PROGRESS"
+                    and task.current_attempt_id == attempt.attempt_id
+                    and attempt.status == "OPEN"
+                    and help_request.status == "READY"
+                )
+                if scope is not None and not current:
+                    return "not_current"
                 if audio.status in ("READY", "SAVED"):
                     try:
                         store.read(audio.storage_ref, audio.content_sha256)
@@ -64,23 +72,23 @@ def run_audio(engine, audio_id, store, synthesizer, config):
                     return "unknown"
                 if audio.status != "WAITING":
                     return audio.status.lower()
-                if (
-                    owner.status != "IN_PROGRESS"
-                    or task.current_attempt_id != attempt.attempt_id
-                    or attempt.status != "OPEN"
-                    or help_request.status != "READY"
-                ):
+                if not current:
                     return "not_current"
                 source = help_request.guidance_text
-                if (
+                invalid_source = (
                     not source
                     or audio.attempt_id != attempt.attempt_id
                     or hashlib.sha256(source.encode()).hexdigest() != audio.text_sha256
-                ):
+                )
+                if invalid_source and scope is None:
                     raise ValueError("Guidance audio source mismatch")
                 if audio.config is not None and audio.config != config:
-                    raise ValueError("TTS configuration conflicts with frozen operation")
+                    if scope is None:
+                        raise ValueError("TTS configuration conflicts with frozen operation")
+                    config = validate_config(audio.config)
                 try:
+                    if invalid_source:
+                        raise TTSError("invalid_source")
                     if hasattr(synthesizer, "validate"):
                         synthesizer.validate(config)
                 except TTSError as exc:
@@ -146,7 +154,12 @@ def run_audio(engine, audio_id, store, synthesizer, config):
                 ]
             with Session(engine) as db, db.begin():
                 audio = db.get(GuidanceAudio, audio_id, with_for_update=True)
-                store.read(audio.storage_ref, audio.content_sha256)
+                try:
+                    store.read(audio.storage_ref, audio.content_sha256)
+                except (ValueError, OSError):
+                    if scope is None:
+                        raise
+                    return "invalid_resource"
                 audio.status = "READY"
             return "ready"
         finally:
