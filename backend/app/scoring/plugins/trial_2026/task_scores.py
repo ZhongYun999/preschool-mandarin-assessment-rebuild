@@ -3,7 +3,15 @@
 from collections.abc import Mapping, Sequence
 from decimal import ROUND_HALF_UP, Context, Decimal, localcontext
 
-from app.evaluation import asr_contract, qa_acoustic_contract, qa_formal_text_contract
+from app.evaluation import (
+    asr_contract,
+    qa_acoustic_contract,
+    qa_formal_text_contract,
+    speaking_acoustic_contract,
+    speaking_qwen_contract,
+    speaking_text_contract,
+    speaking_text_execution_contract,
+)
 
 _CHOICES = ("A", "B", "C")
 
@@ -190,4 +198,154 @@ def apply_qa_override(
     """Return the teacher's adopted QA score."""
     if task_context.get("task_type") != "qa":
         raise ValueError("task_type 须为 qa")
+    return _override_score(override_value)
+
+
+def _speaking_evidence(raw_evaluations, submission_facts):
+    asr_id = (speaking_qwen_contract.SOURCE, speaking_qwen_contract.VERSION)
+    acoustic_id = (speaking_acoustic_contract.SOURCE, speaking_acoustic_contract.VERSION_V2)
+    text_ids = (
+        (speaking_text_execution_contract.QWEN_SOURCE, speaking_text_execution_contract.VERSION),
+        (
+            speaking_text_execution_contract.DEEPSEEK_SOURCE,
+            speaking_text_execution_contract.VERSION,
+        ),
+    )
+    if not isinstance(raw_evaluations, Sequence) or len(raw_evaluations) != 3:
+        raise ValueError("Speaking 须提供三类必要原始评价")
+    evidence = {}
+    for evaluation in raw_evaluations:
+        requirement = evaluation.get("requirement") if isinstance(evaluation, Mapping) else None
+        identity = (
+            (requirement.get("source"), requirement.get("version"))
+            if isinstance(requirement, Mapping)
+            else None
+        )
+        if identity not in (asr_id, acoustic_id, *text_ids):
+            raise ValueError("Speaking 原始评价来源或版本不符")
+        key = "text" if identity in text_ids else identity
+        if key in evidence or not isinstance(evaluation.get("payload"), dict):
+            raise ValueError("Speaking 原始评价重复或载荷不合法")
+        evidence[key] = evaluation
+
+    asr = evidence[asr_id]
+    acoustic = evidence[acoustic_id]
+    try:
+        source = asr["input_refs"]["speaking_source"]
+        frozen = submission_facts["segments"]
+        if (
+            not isinstance(frozen, list)
+            or not frozen
+            or len(frozen) != len(source["segments"])
+            or any(
+                facts[key] != value
+                for facts, segment in zip(frozen, source["segments"], strict=True)
+                for key, value in segment.items()
+            )
+        ):
+            raise ValueError("Speaking 正式 ASR 的片段与冻结作答不一致")
+        recognition = speaking_qwen_contract.validate_result(
+            asr["payload"],
+            asr["requirement"],
+            source,
+            asr["input_refs"]["dependencies"]["speaking_consumption"],
+            asr["provider"],
+            asr["model"],
+        )
+        acoustic_refs = acoustic["input_refs"]
+        acoustic_consumption = acoustic_refs["dependencies"]["speaking_consumption"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Speaking 正式评价的冻结输入或 ASR 结果不合法") from exc
+    if recognition["status"] != "TEXT":
+        raise ValueError("Speaking 评分需要正式 ASR 的有效转写")
+    if acoustic_refs.get("speaking_source") != source or not (
+        speaking_acoustic_contract.valid_v2_payload(
+            acoustic["payload"], acoustic["requirement"], source, acoustic_consumption
+        )
+    ):
+        raise ValueError("Speaking 声学评价指标或冻结片段不合法")
+
+    text = evidence["text"]
+    requirement = text["requirement"]
+    payload = text["payload"]
+    bands = payload.get("evaluation")
+    if (
+        payload.get("business_contract")
+        != {"source": speaking_text_contract.SOURCE, "version": speaking_text_contract.VERSION}
+        or payload.get("execution_contract")
+        != {"source": requirement["source"], "version": requirement["version"]}
+        or not speaking_text_execution_contract.supports_source(
+            requirement.get("parameters"), requirement["source"]
+        )
+        or not speaking_text_contract.valid_result(bands)
+    ):
+        raise ValueError("Speaking 文本评价的合同或档位不合法")
+    return bands, acoustic["payload"]["aggregate"]
+
+
+def _effective_speaking_help(submission_facts):
+    count = submission_facts.get("effective_help_count")
+    delivered = submission_facts.get("delivered_help")
+    if (
+        type(count) is not int
+        or count < 0
+        or not isinstance(delivered, list)
+        or count != len(delivered)
+    ):
+        raise ValueError("Speaking 有效求助计数须与冻结交付记录一致")
+    ids = [item.get("help_request_id") if isinstance(item, Mapping) else None for item in delivered]
+    if (
+        any(not isinstance(identity, str) or not identity.strip() for identity in ids)
+        or len(set(ids)) != count
+    ):
+        raise ValueError("Speaking 冻结交付的求助身份须非空且唯一")
+    return count
+
+
+def score_speaking(
+    task_context: Mapping[str, object],
+    raw_evaluations: Sequence[Mapping[str, object]],
+    submission_facts: Mapping[str, object],
+) -> dict[str, object]:
+    """Calculate the four Speaking dimensions from frozen evidence."""
+    if task_context.get("task_type") != "speaking":
+        raise ValueError("task_type 须为 speaking")
+    bands, aggregate = _speaking_evidence(raw_evaluations, submission_facts)
+    help_count = _effective_speaking_help(submission_facts)
+    short, conditions = speaking_acoustic_contract.diagnostic_conditions(aggregate)
+    with localcontext(Context(prec=28)):
+        quarter = Decimal("0.25")
+        speech = quarter * (1 if short else 4 - conditions)
+        expression = Decimal(str(bands["expression_naturalness_score"]))
+        deduction = min(help_count * quarter, expression - quarter)
+        independence = expression - deduction
+        score = (
+            Decimal(str(bands["content_coherence_score"]))
+            + speech
+            + Decimal(str(bands["vocabulary_grammar_score"]))
+            + independence
+        )
+    return {
+        "score": float(score),
+        "dimensions": {
+            "content_coherence_score": bands["content_coherence_score"],
+            "speech_clarity_fluency_score": float(speech),
+            "vocabulary_grammar_score": bands["vocabulary_grammar_score"],
+            "expression_naturalness_independence_score": float(independence),
+        },
+        "support": {
+            "effective_help_count": help_count,
+            "base_expression_naturalness_score": bands["expression_naturalness_score"],
+            "applied_deduction": float(deduction),
+        },
+    }
+
+
+def apply_speaking_override(
+    task_context: Mapping[str, object],
+    _automatic: Mapping[str, object],
+    override_value: object,
+) -> dict[str, int | float]:
+    if task_context.get("task_type") != "speaking":
+        raise ValueError("task_type 须为 speaking")
     return _override_score(override_value)

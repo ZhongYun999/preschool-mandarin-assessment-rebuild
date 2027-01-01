@@ -41,7 +41,8 @@ from app.sessions.assessment_session import TEACHER_MANAGEMENT_SCOPE, Assessment
 
 LOG = logging.getLogger(__name__)
 ASR = (speaking_qwen_contract.SOURCE, speaking_qwen_contract.VERSION)
-ACOUSTIC = (speaking_acoustic.SOURCE, speaking_acoustic.VERSION)
+ACOUSTIC = speaking_acoustic.CONTRACTS[0]
+SPECIALIZED = (ASR, ACOUSTIC, speaking_acoustic.CONTRACTS[1])
 BATCH_SIZE = 8
 LEASE = timedelta(minutes=5)
 IDLE_SECONDS = 2
@@ -149,7 +150,7 @@ class EvaluationWorker:
             recording_store=self.recordings,
             derived_recording_store=self.derived,
             scope=TEACHER_MANAGEMENT_SCOPE,
-            exclude_sources=(ASR, ACOUSTIC),
+            exclude_sources=SPECIALIZED,
             should_stop=should_stop,
         )
         progress = bool(result["scheduled"] or result["recovered"] or result["finished"])
@@ -160,7 +161,7 @@ class EvaluationWorker:
                 db, scope=TEACHER_MANAGEMENT_SCOPE, limit=BATCH_SIZE
             )
         progress |= bool(recovered)
-        for contract in (ASR, ACOUSTIC):
+        for contract in SPECIALIZED:
             if should_stop is not None and should_stop():
                 break
             progress |= self._specialized(contract, should_stop)
