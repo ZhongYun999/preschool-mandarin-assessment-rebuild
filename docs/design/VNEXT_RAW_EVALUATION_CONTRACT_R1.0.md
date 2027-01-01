@@ -67,6 +67,10 @@
 
 讯飞官方文档确认中文题型的字段集合不同，并说明部分维度取决于 `extra_ability=multi_dimension` 等能力。设计不能把上表全部强制为非空，也不能把某项未返回的维度值随意补零。判断哪些字段是**某个已选评测合同**所必需，需要结合当前类别／权限／真正的输出格式进行适配。
 
+VNext 当前的 `iflytek-ise/1` 仅用于 Repetition，支持 `read_word` 和 `read_sentence`。Worker 从冻结的 `EvaluationPlan` 读取类别及其他请求参数，参考文本取冻结的 `TaskRevision.reference_answer`。`read_word` 的 `grade` 必须为 JSON `null`，供应商请求省略该字段。`read_sentence` 保留既有 `group`、`grade` 和音频规格合同。
+
+流式 XML 的整题节点位于 `xml_result/<category>/rec_paper/<category>`。两个类别节点均须匹配冻结参数，整题评分节点必须唯一。子级 `sentence`、`word`、`syll` 和 `phone` 仅作为明细保留。成功结果需要有效整题总分，缺失的可选维度保持 `null`。拒识或非零 `except_info` 继续作为诊断证据保存，不产生可评分结果。
+
 外部参考：
 - https://www.xfyun.cn/doc/voiceservice/ise/API.html
 - https://www.xfyun.cn/doc/voiceservice/ise/ise_protocol.html

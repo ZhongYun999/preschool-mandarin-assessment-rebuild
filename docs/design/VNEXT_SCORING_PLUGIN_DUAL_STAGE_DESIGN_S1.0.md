@@ -177,6 +177,7 @@ else:
 ### 10.3 Repetition 跟读题
 
 - 单题算法读取 `task_context.task_type = "repetition"`、唯一一条 ISE 原始评价和 Submission 的 `replay_playback_ids`。评价包装使用结算服务传入的 `requirement.source = "iflytek-ise"`、`requirement.version = "1"` 以及 `payload`。ISE 消费者使用冻结的 `TaskRevision.reference_answer`。
+- `iflytek-ise/1` 支持冻结的 `read_word` 和 `read_sentence`，两类成功结果共用同一总分折算与重听扣分规则。可选原始维度是否存在不影响计分。
 - 仅在 `payload.is_rejected` 为 `false`、`payload.except_info` 为字符串 `"0"` 且 `payload.scores.total_score` 为 0～100 的有限 JSON 数值时计分。缺失、重复、来源或版本错误、拒识及异常评价均拒绝评分。合法零分参与计算。
 - 基础分为原始总分除以 20，再用 `Decimal` 和 `ROUND_HALF_UP` 保留两位小数。有效主动重听身份沿用 §10.2 的校验规则。第一次免费，从第二次开始每次扣 0.50 分，实际扣分以基础分为上限。自动分为基础分减实际扣分。
 - 自动结果保存 `score`、`ise_total_score`、`base_score`、`replay_count`、`excess_replay_count` 和 `replay_deduction`。ISE 的其他维度、XML 和发音明细留在原始评价。教师覆盖沿用 §10.2 的 0～5 有限 JSON 数值合同，采用分直接供整卷汇总。
@@ -201,7 +202,7 @@ else:
 - 每轮首次有效主动重听免费，之后每次扣 0.5。各轮冻结计数须等于对应身份列表长度，重听身份须全题唯一，与 GUIDE 及各轮首播身份隔离。总扣分以基础分为上限，最低得 0。输出基础分、维度、总分和逐轮重听扣分明细。
 - 教师覆盖使用 §10.2 的 0～5 数值合同，覆盖分直接供整卷汇总。文本建议、任一轮命中的声学建议和抽样统一交给复核基础设施。评价缺失或不合法时不生成自动分。
 
-SCORING-01A 已实现整卷算法，SCORING-01B1～01B4 已实现 Instruction、Repetition、QA 和 Speaking 的自动评分与教师覆盖纯函数，QA 本地声学和 Speaking 声学 v2 已接入正式后台评价 Worker。现有 `iflytek-ise/1` 只支持 `read_sentence`。正式样卷同时有短词语和句子，生产插件注册前仍需支持 `read_word`，按冻结跟读目标选择评价类别并将其纳入冻结的 EvaluationPlan。
+SCORING-01A 已实现整卷算法，SCORING-01B1～01B4 已实现 Instruction、Repetition、QA 和 Speaking 的自动评分与教师覆盖纯函数，QA 本地声学和 Speaking 声学 v2 已接入正式后台评价 Worker。SCORING-01C 已完成 `iflytek-ise/1` 的两类跟读评价接入。正式样卷同时有词语和句子，发布时仍需按跟读目标为每题确定类别并纳入冻结的 EvaluationPlan。
 
 SCORING-01B5A／01B5B 已实现 Dialogue 正式文本与本地声学评价、单题转换及教师覆盖。
 
