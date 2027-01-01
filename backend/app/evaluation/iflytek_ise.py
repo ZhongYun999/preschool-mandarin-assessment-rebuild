@@ -28,6 +28,7 @@ VERSION = "1"
 MODEL = "iflytek-ise-streaming"
 HOST = "ise-api.xfyun.cn"
 PATH = "/v2/open-ise"
+CATEGORIES = ("read_sentence", "read_word")
 SCORES = (
     "total_score",
     "accuracy_score",
@@ -43,14 +44,16 @@ def valid_parameters(params):
     if not isinstance(params, dict) or set(params) != {"category", "group", "grade", "audio_spec"}:
         return False
     if (
-        params["category"] != "read_sentence"
+        params["category"] not in CATEGORIES
         or not isinstance(params["group"], str)
         or params["group"] not in {"adult", "youth", "pupil"}
     ):
         return False
     if params["grade"] not in (None, "junior", "middle", "senior"):
         return False
-    if params["grade"] is not None and params["group"] != "pupil":
+    if params["grade"] is not None and (
+        params["category"] == "read_word" or params["group"] != "pupil"
+    ):
         return False
     try:
         spec = AudioSpec(**params["audio_spec"])
@@ -81,19 +84,34 @@ def signed_url(api_key, api_secret, now=None):
     return f"wss://{HOST}{PATH}?{query}"
 
 
-def parse_xml(xml):
+def _category_node(parent, category):
+    nodes = [child for child in parent if child.tag.startswith("read_")]
+    if len(nodes) != 1 or nodes[0].tag != category:
+        raise ValueError
+    return nodes[0]
+
+
+def parse_xml(xml, category="read_sentence"):
     try:
-        root = ElementTree.fromstring(xml)
-        scores = [
-            node
-            for node in root.iter("read_sentence")
-            if "total_score" in node.attrib
-            or "is_rejected" in node.attrib
-            or "except_info" in node.attrib
-        ]
-        if len(scores) != 1:
+        if category not in CATEGORIES:
             raise ValueError
-        node = scores[0]
+        root = ElementTree.fromstring(xml)
+        outer = _category_node(root, category) if root.tag == "xml_result" else root
+        if outer.tag != category:
+            raise ValueError
+        papers = outer.findall("rec_paper")
+        if papers:
+            # The streaming result is the category node inside rec_paper.
+            if (
+                len(papers) != 1
+                or {"total_score", "is_rejected", "except_info"} & outer.attrib.keys()
+            ):
+                raise ValueError
+            node = _category_node(papers[0], category)
+        else:
+            if category != "read_sentence" or any(child.tag.startswith("read_") for child in outer):
+                raise ValueError
+            node = outer
         rejected = node.get("is_rejected", "false").lower()
         if rejected not in ("true", "false", "0", "1"):
             raise ValueError
@@ -109,6 +127,11 @@ def parse_xml(xml):
             if value is not None and not math.isfinite(value):
                 raise ValueError
             values[key] = value
+        total = values["total_score"]
+        if not rejected_result and (
+            total is None or (category == "read_word" and not 0 <= total <= 100)
+        ):
+            raise ValueError
         details = [
             {"level": child.tag, "attributes": dict(child.attrib)}
             for child in node.iter()
@@ -296,7 +319,7 @@ class IseRepetition:
                         value in xml for value in credentials
                     ):
                         raise ValueError
-                    result = parse_xml(xml)
+                    result = parse_xml(xml, params["category"])
                     break
         except KnownFailure:
             raise
