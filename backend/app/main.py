@@ -12,6 +12,7 @@ from app.api.teacher_assessment import router as teacher_assessment_router
 from app.api.teacher_llm_provider import router as teacher_llm_provider_router
 from app.api.teacher_papers import router as teacher_papers_router
 from app.api.teacher_review import router as teacher_review_router
+from app.api.teacher_review_evidence import router as teacher_review_evidence_router
 from app.api.teacher_scoring import router as teacher_scoring_router
 
 app = FastAPI(title="VNext Assessment API")
@@ -21,6 +22,7 @@ app.include_router(teacher_papers_router)
 app.include_router(teacher_llm_provider_router)
 app.include_router(teacher_scoring_router)
 app.include_router(teacher_review_router)
+app.include_router(teacher_review_evidence_router)
 app.include_router(teacher_assessment_router)
 app.include_router(assessment_router)
 app.include_router(assessment_operations_router)
