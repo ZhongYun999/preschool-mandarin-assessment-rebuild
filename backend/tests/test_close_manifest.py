@@ -327,7 +327,7 @@ def test_downgrade_preserves_close(db, context):
             command.downgrade(config, "0009_submission")
         c.rollback()
         assert c.scalar(text("SELECT count(*) FROM close_manifests")) == 1
-        assert c.scalar(text("SELECT version_num FROM alembic_version")) == "0032_dialogue_worker"
+        assert c.scalar(text("SELECT version_num FROM alembic_version")) == "0033_participants"
 
 
 @pytest.mark.parametrize("first_action", ["submit", "redo"])
@@ -514,10 +514,10 @@ def test_close_and_upgrade_reject_preexisting_missing_task(db, two_tasks, tmp_pa
     config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
     with db.connect() as c:
         config.attributes["connection"] = c
-        command.downgrade(config, "0010_close_manifest")
-        c.commit()
-        c.execute(text("DELETE FROM session_tasks WHERE session_task_id=:id"), {"id": missing_task})
-        c.commit()
+        delete_task = text("DELETE FROM session_tasks WHERE session_task_id=:id")
+        # Exercise current runtime code on a malformed fixture in the current schema.
+        c.execute(text("ALTER TABLE session_tasks DISABLE TRIGGER guard_session_task_identity"))
+        c.execute(delete_task, {"id": missing_task})
         with pytest.raises(SessionTaskIntegrityError) as exc, Session(bind=c) as s, s.begin():
             close_session(s, session_id=sid, close_request_id="close")
         assert exc.value.missing_paper_entry_ids == [missing_entry]
@@ -532,6 +532,10 @@ def test_close_and_upgrade_reject_preexisting_missing_task(db, two_tasks, tmp_pa
             c.scalar(text("SELECT count(*) FROM close_manifests WHERE session_id=:id"), {"id": sid})
             == 0
         )
+        c.commit()
+        command.downgrade(config, "0010_close_manifest")
+        c.commit()
+        c.execute(delete_task, {"id": missing_task})
         c.commit()
         with pytest.raises(DBAPIError, match="require reconciliation"):
             command.upgrade(config, "head")

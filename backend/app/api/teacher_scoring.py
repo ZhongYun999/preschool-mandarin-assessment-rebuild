@@ -6,8 +6,8 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import exists, func, select, text
 from sqlalchemy.orm import Session
 
@@ -15,6 +15,7 @@ from app.api.teacher_api import get_db
 from app.api.teacher_auth import require_scoring_access
 from app.evaluation.models import EvaluationJob
 from app.papers.paper import EvaluationPlan, Paper, PaperEntry
+from app.participants.models import Participant
 from app.scoring.models import (
     AutomaticPaperScore,
     AutomaticTaskScore,
@@ -33,7 +34,16 @@ router = APIRouter(prefix="/teacher", dependencies=[Depends(require_scoring_acce
 db_dependency = Depends(get_db)
 
 
+class ParticipantIdentity(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    participant_id: UUID
+    participant_code: str
+    name: str
+
+
 class SessionSummary(BaseModel):
+    participant: ParticipantIdentity | None
     session_id: UUID
     paper_id: UUID
     status: str
@@ -100,6 +110,7 @@ class PaperScoreView(BaseModel):
 
 
 class ScoringView(BaseModel):
+    participant: ParticipantIdentity | None
     session_id: UUID
     status: str
     manifest_id: UUID | None
@@ -280,7 +291,7 @@ def decision_view(decision):
     )
 
 
-def _readonly_snapshot(db: Session) -> None:
+def readonly_snapshot(db: Session) -> None:
     # Keep a coherent view across the projection queries and prevent writes.
     db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
 
@@ -294,12 +305,23 @@ def owner_or_404(db, sid):
 
 @router.get("/sessions", response_model=SessionPage)
 def sessions(
+    response: Response,
     db: Session = db_dependency,
     status: Literal["IN_PROGRESS", "INPUT_CLOSED", "COMPLETED"] | None = None,
+    participant_id: UUID | None = None,
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ):
-    _readonly_snapshot(db)
+    readonly_snapshot(db)
+    response.headers["Cache-Control"] = "no-store"
+    return session_page(
+        db, participant_id=participant_id, status=status, limit=limit, offset=offset
+    )
+
+
+def session_page(
+    db: Session, *, participant_id: UUID | None, status: str | None, limit: int, offset: int
+) -> SessionPage:
     has_decision = exists(
         select(ReviewDecision.decision_id)
         .where(
@@ -315,24 +337,27 @@ def sessions(
     )
     query = select(
         AssessmentSession,
+        Participant,
         exists().where(CloseManifest.session_id == AssessmentSession.session_id),
         exists().where(FinalScoreResult.session_id == AssessmentSession.session_id),
         waiting_review,
-    )
-    count = select(func.count()).select_from(AssessmentSession)
+    ).outerjoin(Participant, Participant.participant_id == AssessmentSession.participant_id)
+    filters = []
     if status is not None:
-        query, count = (
-            query.where(AssessmentSession.status == status),
-            count.where(AssessmentSession.status == status),
-        )
+        filters.append(AssessmentSession.status == status)
+    if participant_id is not None:
+        filters.append(AssessmentSession.participant_id == participant_id)
+    count = select(func.count()).select_from(AssessmentSession).where(*filters)
     rows = db.execute(
-        query.order_by(AssessmentSession.created_at.desc(), AssessmentSession.session_id.desc())
+        query.where(*filters)
+        .order_by(AssessmentSession.created_at.desc(), AssessmentSession.session_id.desc())
         .limit(limit)
         .offset(offset)
     ).all()
     return SessionPage(
         items=[
             SessionSummary(
+                participant=participant,
                 session_id=o.session_id,
                 paper_id=o.paper_id,
                 status=o.status,
@@ -345,7 +370,7 @@ def sessions(
                 if closed
                 else "IN_PROGRESS",
             )
-            for o, closed, done, waiting in rows
+            for o, participant, closed, done, waiting in rows
         ],
         total=db.scalar(count),
         limit=limit,
@@ -631,8 +656,8 @@ def _snapshot(db, sid):
 
 
 @router.get("/sessions/{session_id}/scoring", response_model=ScoringView)
-def scoring(session_id: UUID, db: Session = db_dependency):
-    _readonly_snapshot(db)
+def scoring(session_id: UUID, response: Response, db: Session = db_dependency):
+    readonly_snapshot(db)
     (
         owner,
         paper,
@@ -646,7 +671,12 @@ def scoring(session_id: UUID, db: Session = db_dependency):
         progress,
         _,
     ) = _snapshot(db, session_id)
+    participant = (
+        db.get(Participant, owner.participant_id) if owner.participant_id is not None else None
+    )
+    response.headers["Cache-Control"] = "no-store"
     return ScoringView(
+        participant=participant,
         session_id=session_id,
         status=owner.status,
         manifest_id=manifest.manifest_id if manifest else None,
@@ -664,7 +694,7 @@ def scoring(session_id: UUID, db: Session = db_dependency):
 
 @router.get("/sessions/{session_id}/reviews", response_model=ReviewsView)
 def reviews(session_id: UUID, db: Session = db_dependency):
-    _readonly_snapshot(db)
+    readonly_snapshot(db)
     _, _, manifest, tasks, _, previews, decisions, blockers, diagnostics, _, _ = _snapshot(
         db, session_id
     )
@@ -681,7 +711,7 @@ def reviews(session_id: UUID, db: Session = db_dependency):
 
 @router.get("/sessions/{session_id}/result", response_model=ResultView)
 def result(session_id: UUID, db: Session = db_dependency):
-    _readonly_snapshot(db)
+    readonly_snapshot(db)
     owner = owner_or_404(db, session_id)
     final = db.scalar(select(FinalScoreResult).where(FinalScoreResult.session_id == session_id))
     if owner.status != "COMPLETED" or final is None:

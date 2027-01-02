@@ -4,7 +4,7 @@
 
 | 能力 | teacher | admin |
 |---|---|---|
-| 题库、试卷、音频、测评、评分查询和人工复核 | 是 | 是 |
+| 题库、试卷、音频、受测者档案、测评、评分查询和人工复核 | 是 | 是 |
 | 用户管理、全局 LLM 供应商和 Speaking 运行政策 | 否 | 是 |
 
 `POST /auth/login` 接受 JSON 用户名与密码，必须有 `VNEXT_AUTH_ALLOWED_ORIGINS` 中精确匹配的 Origin，返回用户信息和会话绑定的 `csrf_token`，同时设置 `vnext_teacher_session` Cookie。Cookie 为 HttpOnly、SameSite=Lax、Path=/，默认 Secure，不设置 Domain；有效期由 `VNEXT_AUTH_SESSION_HOURS` 指定，默认 24 小时。本地 HTTP 可明确设置 `VNEXT_AUTH_COOKIE_SECURE=false`；生产须使用 HTTPS 和默认 Secure。可信 Origin 使用逗号分隔，禁止任意跨域凭据访问。

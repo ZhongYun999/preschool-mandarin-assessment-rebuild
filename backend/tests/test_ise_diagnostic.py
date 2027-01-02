@@ -118,7 +118,7 @@ def test_downgrade_refuses_to_discard_diagnostic_history(db, dependency_flow):
     from alembic import command
     from alembic.config import Config
 
-    flow = dependency_flow()
+    flow = dependency_flow(legacy=True)
     asr, _, _, sources = adapters(flow)
 
     def reject(inputs, requirement):

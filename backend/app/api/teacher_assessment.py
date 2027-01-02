@@ -86,6 +86,7 @@ def _same_json_value(left, right):
 class CreateSessionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     paper_id: UUID
+    participant_id: UUID | None = None
     create_request_id: str = Field(strict=True, min_length=1)
     review_policy: dict[str, Any]
 
@@ -100,6 +101,7 @@ class CreateSessionRequest(BaseModel):
 class SessionCreated(BaseModel):
     session_id: UUID
     paper_id: UUID
+    participant_id: UUID | None
     status: str
 
 
@@ -129,9 +131,12 @@ def create_assessment(
                     AssessmentSession.create_request_id == body.create_request_id,
                 )
             )
+            if existing is None and body.participant_id is None:
+                raise HTTPException(status_code=422, detail="Participant is required")
             owner = create_session(
                 db,
                 paper_id=body.paper_id,
+                participant_id=body.participant_id,
                 scope=TEACHER_MANAGEMENT_SCOPE,
                 create_request_id=body.create_request_id,
                 review_policy=body.review_policy,
@@ -160,12 +165,17 @@ def create_assessment(
                     paper_entry_ids=entry_ids,
                 )
             result = SessionCreated(
-                session_id=owner.session_id, paper_id=owner.paper_id, status=owner.status
+                session_id=owner.session_id,
+                paper_id=owner.paper_id,
+                participant_id=owner.participant_id,
+                status=owner.status,
             )
         return result
     except PolicyUndetermined as exc:
         raise HTTPException(status_code=422, detail="Invalid review policy") from exc
     except ValueError as exc:
+        if str(exc) == "Participant not found":
+            raise HTTPException(status_code=404, detail="Participant not found") from exc
         if str(exc) in (
             "Scoring plugin is unavailable",
             "Frozen evaluation contract is unavailable or incompatible",

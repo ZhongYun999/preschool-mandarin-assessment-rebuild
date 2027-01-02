@@ -7,7 +7,7 @@ from uuid import UUID
 import pytest
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
-from test_assessment_http import access, create_body, issue
+from test_assessment_http import access, create_body, issue, legacy_session_id
 from test_fixed_audio import Synth
 from test_paper import draft
 from test_publication import TEST_AUDIO_CONFIG, TestPlugin
@@ -117,6 +117,7 @@ def dependency_flow(db, bank, client, tmp_path):
         requirements=None,
         version2=False,
         schedule_jobs=True,
+        legacy=False,
     ):
         if requirements is None:
             llm = {**LLM, "version": "2"} if allow_no_text else LLM
@@ -156,11 +157,14 @@ def dependency_flow(db, bank, client, tmp_path):
         app.dependency_overrides[get_audio_store] = lambda: fixed
         app.dependency_overrides[get_recording_store] = lambda: store
         app.dependency_overrides[get_scoring_registry] = lambda: registry
-        response = client.post(
-            "/teacher/assessment/sessions", headers=AUTH, json=create_body(paper)
-        )
-        assert response.status_code == 200, response.text
-        sid = response.json()["session_id"]
+        if legacy:
+            sid = legacy_session_id(db, paper, fixed, registry)
+        else:
+            response = client.post(
+                "/teacher/assessment/sessions", headers=AUTH, json=create_body(db, paper)
+            )
+            assert response.status_code == 200, response.text
+            sid = response.json()["session_id"]
         headers = access(issue(client, sid))
         root = f"/assessment/sessions/{sid}"
         tasks = client.get(root, headers=headers).json()["tasks"]

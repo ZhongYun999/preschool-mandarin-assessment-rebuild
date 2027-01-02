@@ -96,7 +96,7 @@ def test_downgrade_preserves_process_asr_diagnostics(db, client, flow):
     from alembic.config import Config
     from sqlalchemy.exc import DBAPIError
 
-    root, base, h, aid = ready(client, flow)
+    root, base, h, aid = ready(client, lambda guide: flow(guide, legacy=True))
     operation_id, _ = segment(client, root, base, h, aid, "rec")
     with Session(db) as session, session.begin():
         session.get(SpeakingASR, operation_id).diagnostic_history = [{"status": "FAILED"}]
@@ -107,7 +107,7 @@ def test_downgrade_preserves_process_asr_diagnostics(db, client, flow):
             command.downgrade(config, "0028_evaluation_diagnostics")
         connection.rollback()
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "0032_dialogue_worker"
+            "0033_participants"
         )
 
 

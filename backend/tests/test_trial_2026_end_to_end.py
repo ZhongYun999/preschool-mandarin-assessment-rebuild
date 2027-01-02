@@ -537,7 +537,7 @@ def assert_review_materials(db, client, endpoint, initial, headers, old_submissi
             client.post(
                 "/teacher/assessment/sessions",
                 headers=AUTH,
-                json=create_body(paper_id, "other-review-session"),
+                json=create_body(db, paper_id, "other-review-session"),
             )
         )["session_id"]
         assert (
@@ -615,7 +615,7 @@ def test_trial_2026_complete_assessment(db, bank, client, providers, monkeypatch
     monkeypatch.setenv(
         "TRIAL_2026_SPEAKING_TEXT_MODEL", "qwen-plus" if grade == "大班" else "deepseek-flash"
     )
-    create = create_body(paper)
+    create = create_body(db, paper)
     if grade == "中班":
         create["review_policy"]["task_type_ratios"] = {"repetition": 1, "speaking": 1}
     sid = ok(client.post("/teacher/assessment/sessions", headers=AUTH, json=create))["session_id"]

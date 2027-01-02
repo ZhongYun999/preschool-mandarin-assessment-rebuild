@@ -91,7 +91,7 @@ python -m unittest discover -s scripts -p 'test_*.py'
 
 编辑已有草稿、选评分插件及发布时传入上次读取的 `edit_version` 作为 `expected_version`。写操作成功时返回试卷详情和当前版本。版本过期返回 409，客户端应重新读取后再提交。发布被领域预检阻止时，409 响应的 `detail` 包含同一预检结构。已发布的试卷可以复制后编辑。
 
-发布成功后调用现有固定音频接口。确认 `GET /teacher/papers/{paper_id}/audio` 返回 `ready: true` 后，可通过 `POST /teacher/assessment/sessions` 创建正式场次，提交 `paper_id`、稳定的 `create_request_id` 和 `review_policy`，例如 `{"version":"v1","default_ratio":0}`。
+发布成功后调用现有固定音频接口。确认 `GET /teacher/papers/{paper_id}/audio` 返回 `ready: true` 后，可通过 `POST /teacher/assessment/sessions` 创建正式场次，提交 `participant_id`、`paper_id`、稳定的 `create_request_id` 和 `review_policy`，例如 `{"version":"v1","default_ratio":0}`。
 
 ## PR 检查
 
@@ -173,9 +173,21 @@ Speaking 正式评价 Worker 独立核验 `speaking-input-v1`，将完整有序�
 - 转写标记来源。Speaking 优先展示同片段已有的正式识别，缺少时展示提交绑定的过程识别。没有可信转写时为 `null`，已确认的空转写为 `NO_TEXT`。
 - 录音 URL 位于证据路径下的 `/recordings/{recording_id}`。浏览器用教师登录 Cookie 读取，服务端逐次校验录音归属和内容摘要。场次未封卷、录音归属不匹配、文件丢失或损坏均返回 404。
 
-### 施测 Session 与访问凭据
+### 受测者档案与施测 Session
 
-教师或管理员可调用 `POST /teacher/assessment/sessions`，提交 `paper_id`、稳定的 `create_request_id` 和 V1 `review_policy` 创建 Session。重复创建请求返回同一 Session，不签发或改变访问凭据；不同参数复用请求标识会冲突。新 Session 必须使用可解释的 V1 复核策略，既有历史策略的幂等重传保持原样。
+教师和管理员使用同一登录 Cookie，写请求须附带 `X-CSRF-Token`。
+
+| 接口 | 合同 |
+| --- | --- |
+| `GET /teacher/participants` | 分页返回 `items`、`total`、`limit`、`offset`。可组合按 `participant_code`、`grade_level`、`kindergarten`、`class_name` 精确匹配，以及按 `name` 子串查询。 |
+| `POST /teacher/participants` | 创建档案并返回 201。必填 `participant_code`、`name`，去除首尾空白后须非空。可选 `grade_level`、`kindergarten`、`class_name`、`age`、`gender`、`notes`。编号按大小写区分且唯一，重复返回 409。同名允许独立建档。 |
+| `GET /teacher/participants/{participant_id}` | 返回档案、UUID、创建和更新时间。 |
+| `PATCH /teacher/participants/{participant_id}` | 修改请求中提供的字段，可用 `null` 清空可选字段。档案不存在返回 404。 |
+| `GET /teacher/participants/{participant_id}/sessions` | 分页返回指定档案的测评记录，档案不存在返回 404。分页与教师场次列表一致。 |
+
+新建正式场次调用 `POST /teacher/assessment/sessions`，提交已存在的 `participant_id`、已发布的 `paper_id`、稳定的 `create_request_id` 和 V1 `review_policy`。缺少新建所需的受测者身份返回 422，档案不存在返回 404。相同请求及参数返回原 Session，复用请求标识而更换档案、试卷或策略返回 409。不同请求可为同一儿童重复使用同一试卷。档案学段不限制选卷，评分继续依据冻结试卷。
+
+`GET /teacher/sessions` 支持按 `participant_id` 筛选。教师场次列表及 `GET /teacher/sessions/{session_id}/scoring` 中的 `participant` 返回 UUID、当前编号和姓名。迁移 `0033_participants` 保留旧场次，未知归属为 `null`，旧请求仍可按原参数重传。迁移不会自动补绑，已有档案时拒绝降级以保留数据。
 
 管理方调用 `POST /teacher/assessment/sessions/{session_id}/access-token` 明确签发高熵 Session Bearer Token。明文只在这次响应中返回，数据库仅保存摘要，响应禁止缓存；通过受控渠道将 Token 交给施测端，不将其写入 URL、日志或仓库。每次调用都是**追加签发**：之前的 Token 继续有效，不隐式轮换或限制设备数量。若响应丢失或 Token 遗失，管理方再次签发新的 Token；数据库无法恢复旧明文。签发响应包含 `credential_id`，用于管理该凭据。
 

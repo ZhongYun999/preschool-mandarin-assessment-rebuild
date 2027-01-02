@@ -148,8 +148,8 @@ def qa_formal(dependency_flow, monkeypatch):
 
     monkeypatch.setattr(common, "make_registry", registry_factory)
 
-    def create(close=True, no_text=False):
-        f = dependency_flow(requirements=[ASR, TEXT], close=close, no_text=no_text)
+    def create(close=True, no_text=False, *, legacy=False):
+        f = dependency_flow(requirements=[ASR, TEXT], close=close, no_text=no_text, legacy=legacy)
         asr, llm = Asr(f), FakeText()
         return (
             f,

@@ -27,6 +27,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 from app.database import Base
 from app.media.fixed_audio import AudioStore, readiness
 from app.papers.paper import EvaluationPlan, Paper, PaperEntry
+from app.participants.models import Participant
 from app.scoring.registry import PRODUCTION_REGISTRY, Registry
 from app.taskbank.models import TaskRevision
 
@@ -48,6 +49,9 @@ class AssessmentSession(Base):
     )
     session_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
     paper_id: Mapped[UUID] = mapped_column(ForeignKey("papers.paper_id"), nullable=False)
+    participant_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("participants.participant_id", name="fk_session_participant"), index=True
+    )
     scope: Mapped[str] = mapped_column(Text, nullable=False)
     create_request_id: Mapped[str] = mapped_column(Text, nullable=False)
     review_policy: Mapped[dict] = mapped_column(JSONB, nullable=False)
@@ -123,6 +127,7 @@ def create_session(
     review_policy: dict,
     store: AudioStore,
     registry: Registry = PRODUCTION_REGISTRY,
+    participant_id: UUID | None = None,
 ) -> AssessmentSession:
     """Create atomically; scope must be supplied by an already authorized internal caller."""
     _transaction(session)
@@ -145,9 +150,15 @@ def create_session(
         )
     )
     if existing is not None:
-        if existing.paper_id != paper_id or existing.review_policy != policy:
+        if (
+            existing.paper_id != paper_id
+            or existing.participant_id != participant_id
+            or existing.review_policy != policy
+        ):
             raise ValueError("Create request conflicts with existing session")
         return existing
+    if participant_id is not None and session.get(Participant, participant_id) is None:
+        raise ValueError("Participant not found")
     paper = session.scalar(
         select(Paper)
         .where(Paper.paper_id == paper_id)
@@ -179,6 +190,7 @@ def create_session(
     result = AssessmentSession(
         session_id=uuid4(),
         paper_id=paper_id,
+        participant_id=participant_id,
         scope=scope,
         create_request_id=create_request_id,
         review_policy=policy,

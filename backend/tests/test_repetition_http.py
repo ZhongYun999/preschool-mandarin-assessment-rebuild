@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from test_assessment_http import access, create_body, issue
+from test_assessment_http import access, create_body, issue, legacy_session_id
 from test_fixed_audio import Synth
 from test_paper import draft
 from test_publication import TEST_AUDIO_CONFIG, TestPlugin
@@ -56,7 +56,7 @@ def wav():
 
 @pytest.fixture
 def repetition(db, bank, client, tmp_path):
-    def make(required=False):
+    def make(required=False, *, legacy=False):
         plugin = RepetitionPlugin(required)
         contract = EvaluationContract(
             "fake-ise", "1", frozenset({"repetition"}), lambda p: p == {}, False
@@ -105,11 +105,14 @@ def repetition(db, bank, client, tmp_path):
         app.dependency_overrides[get_audio_store] = lambda: fixed
         app.dependency_overrides[get_recording_store] = lambda: recordings
         app.dependency_overrides[get_scoring_registry] = lambda: registry
-        response = client.post(
-            "/teacher/assessment/sessions", headers=AUTH, json=create_body(paper)
-        )
-        assert response.status_code == 200, response.text
-        sid = response.json()["session_id"]
+        if legacy:
+            sid = legacy_session_id(db, paper, fixed, registry)
+        else:
+            response = client.post(
+                "/teacher/assessment/sessions", headers=AUTH, json=create_body(db, paper)
+            )
+            assert response.status_code == 200, response.text
+            sid = response.json()["session_id"]
         headers = access(issue(client, sid))
         root = f"/assessment/sessions/{sid}"
         tasks = client.get(root, headers=headers).json()["tasks"]
@@ -380,7 +383,7 @@ def test_cross_session_recording_isolation_and_closed(db, client, repetition):
         "/teacher/assessment/sessions",
         headers=AUTH,
         json={
-            **create_body(f["paper_id"]),
+            **create_body(db, f["paper_id"]),
             "create_request_id": "other",
         },
     )
@@ -472,7 +475,7 @@ def test_database_recording_history_is_immutable(db, client, repetition):
     from sqlalchemy import text
     from sqlalchemy.exc import DBAPIError
 
-    f = repetition()
+    f = repetition(legacy=True)
     aid = start_ready(client, f)
     rid = start_rec(client, f, aid).json()["recording_id"]
     assert upload(client, f, aid, rid).status_code == 200

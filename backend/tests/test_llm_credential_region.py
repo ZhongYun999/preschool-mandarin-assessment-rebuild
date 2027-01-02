@@ -250,7 +250,7 @@ def test_upgrade_preserves_existing_evaluation_snapshot(db, qa_formal, monkeypat
     identity = Identity(uuid4(), uuid4(), "historical", "Historical", "admin", "test")
     monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: identity)
 
-    f, _, _, sources = qa_formal()
+    f, _, _, sources = qa_formal(legacy=True)
     assert execute_claim(db, claim(db, f, "dashscope-qwen3-asr", sources))
 
     class HistoricalAdapter(FakeText):
