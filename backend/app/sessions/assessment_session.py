@@ -24,6 +24,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, Session, mapped_column
 
+from app.auth.models import User
 from app.database import Base
 from app.media.fixed_audio import AudioStore, readiness
 from app.papers.paper import EvaluationPlan, Paper, PaperEntry
@@ -64,7 +65,7 @@ class AssessmentSession(Base):
     status: Mapped[str] = mapped_column(Text, nullable=False, server_default="IN_PROGRESS")
     invalidated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     invalidated_by: Mapped[UUID | None] = mapped_column(
-        ForeignKey("auth_users.user_id", name="fk_session_invalidated_by")
+        ForeignKey(User.user_id, name="fk_session_invalidated_by")
     )
     invalid_reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(

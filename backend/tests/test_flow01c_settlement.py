@@ -695,7 +695,7 @@ from test_score_review import NonlinearPlugin
 engine = create_engine(os.environ['TEST_DATABASE_URL'], connect_args={'options': '-csearch_path=' + os.environ['FLOW_TEST_SCHEMA']})
 registry = Registry([NonlinearPlugin()], [EvaluationContract('fake', '1', frozenset({'instruction'}), lambda p: p == {}, False)])
 out = run_settlement_once(engine, registry=registry, batch_size=1)
-assert len(out['completed']) == 1 and not out['failures']
+assert len(out['completed']) == 1 and not out['failures'], out
 engine.dispose()
 """
     env = {**os.environ, "FLOW_TEST_SCHEMA": schema}
