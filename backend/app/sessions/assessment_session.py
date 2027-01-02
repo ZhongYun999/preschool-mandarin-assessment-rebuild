@@ -72,6 +72,10 @@ class AssessmentSession(Base):
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
 
+    @property
+    def valid(self) -> bool:
+        return self.invalidated_at is None
+
 
 class SessionTask(Base):
     __tablename__ = "session_tasks"

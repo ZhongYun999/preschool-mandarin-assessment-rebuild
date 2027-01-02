@@ -19,7 +19,13 @@ from sqlalchemy.orm import Session
 from app.api.db import get_db
 from app.api.teacher_auth import require_scoring_access
 from app.api.teacher_result_evidence import TaskEvidence, frozen_task_rows, load_task_evidence
-from app.api.teacher_scoring import SessionFilters, readonly_snapshot, result_task, session_summary
+from app.api.teacher_scoring import (
+    SessionFilters,
+    ValidityFilter,
+    readonly_snapshot,
+    result_task,
+    session_summary,
+)
 from app.scoring.result_query import (
     formal_task_references,
     frozen_paper_grades,
@@ -77,6 +83,9 @@ _SUMMARY_HEADERS = (
     "评级",
     "评分插件",
     "评分插件版本",
+    "测评有效性",
+    "无效标记时间",
+    "无效原因",
 )
 _TASK_HEADERS = (
     "儿童编号",
@@ -99,15 +108,20 @@ _TASK_HEADERS = (
     "是否建议教师复核",
     "建议复核原因",
     "正式采用的复核决定",
+    "测评有效性",
 )
 _WRAP = Alignment(wrap_text=True, vertical="top")
+
+
+class ExportFilters(SessionFilters):
+    validity: ValidityFilter = "VALID"
 
 
 class ExportRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     session_ids: set[UUID] | None = Field(default=None, min_length=1)
-    filters: SessionFilters | None = None
+    filters: ExportFilters | None = None
 
     @model_validator(mode="after")
     def one_selection(self):
@@ -205,6 +219,9 @@ def _summary_values(view):
         view.final_level,
         view.plugin_id,
         view.plugin_version,
+        "有效" if view.valid else "无效",
+        view.invalidated_at.isoformat() if view.invalidated_at is not None else None,
+        view.invalid_reason,
     )
 
 
@@ -242,6 +259,7 @@ def _task_values(owner, task, adopted, evidence, link):
         evidence.review_recommended,
         evidence.review_reasons,
         f"{decision.action} / {decision.revision} / {decision.decision_id}" if decision else None,
+        "有效" if owner.valid else "无效",
     )
 
 

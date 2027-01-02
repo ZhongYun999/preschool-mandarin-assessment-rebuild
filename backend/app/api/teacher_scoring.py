@@ -58,7 +58,16 @@ class ResultParticipant(ParticipantIdentity):
     class_name: str | None
 
 
-class SessionSummary(BaseModel):
+class SessionValidity(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    valid: bool
+    invalidated_at: datetime | None
+    invalidated_by: UUID | None
+    invalid_reason: str | None
+
+
+class SessionSummary(SessionValidity):
     participant: ResultParticipant | None
     session_id: UUID
     paper_id: UUID
@@ -136,7 +145,7 @@ class PaperScoreView(BaseModel):
     result: SafeResult
 
 
-class ScoringView(BaseModel):
+class ScoringView(SessionValidity):
     participant: ParticipantIdentity | None
     session_id: UUID
     status: str
@@ -152,7 +161,7 @@ class ScoringView(BaseModel):
     expected_review_revision: int
 
 
-class ReviewsView(BaseModel):
+class ReviewsView(SessionValidity):
     session_id: UUID
     manifest_id: UUID | None
     tasks: list[TaskView]
@@ -343,6 +352,9 @@ def owner_or_404(db, sid):
 FilterText = Annotated[str, Field(pattern=r"^[^\x00]*$")]
 
 
+ValidityFilter = Literal["ALL", "VALID", "INVALID"]
+
+
 class SessionFilters(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -357,6 +369,7 @@ class SessionFilters(BaseModel):
     paper_id: UUID | None = None
     created_from: AwareDatetime | None = None
     created_to: AwareDatetime | None = None
+    validity: ValidityFilter = "ALL"
 
     def conditions(self) -> list[ColumnElement[bool]]:
         if (
@@ -389,6 +402,10 @@ class SessionFilters(BaseModel):
             filters.append(AssessmentSession.created_at >= self.created_from)
         if self.created_to is not None:
             filters.append(AssessmentSession.created_at < self.created_to)
+        if self.validity == "VALID":
+            filters.append(AssessmentSession.invalidated_at.is_(None))
+        elif self.validity == "INVALID":
+            filters.append(AssessmentSession.invalidated_at.is_not(None))
         return filters
 
 
@@ -437,6 +454,7 @@ def session_summary(row, grades: list[str]) -> SessionSummary:
         }
     level = payload.get("level")
     return SessionSummary(
+        **SessionValidity.model_validate(owner).model_dump(),
         participant=row.Participant,
         session_id=owner.session_id,
         paper_id=owner.paper_id,
@@ -802,6 +820,7 @@ def scoring(session_id: UUID, response: Response, db: Session = db_dependency):
     )
     response.headers["Cache-Control"] = "no-store"
     return ScoringView(
+        **SessionValidity.model_validate(owner).model_dump(),
         participant=participant,
         session_id=session_id,
         status=owner.status,
@@ -819,12 +838,14 @@ def scoring(session_id: UUID, response: Response, db: Session = db_dependency):
 
 
 @router.get("/sessions/{session_id}/reviews", response_model=ReviewsView)
-def reviews(session_id: UUID, db: Session = db_dependency):
+def reviews(session_id: UUID, response: Response, db: Session = db_dependency):
     readonly_snapshot(db)
-    _, _, manifest, tasks, _, previews, decisions, blockers, diagnostics, _, _ = _snapshot(
+    owner, _, manifest, tasks, _, previews, decisions, blockers, diagnostics, _, _ = _snapshot(
         db, session_id
     )
+    response.headers["Cache-Control"] = "no-store"
     return ReviewsView(
+        **SessionValidity.model_validate(owner).model_dump(),
         session_id=session_id,
         manifest_id=manifest.manifest_id if manifest else None,
         tasks=[t for t in tasks if t.review_reason is not None],

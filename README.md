@@ -184,21 +184,27 @@ Speaking 正式评价 Worker 独立核验 `speaking-input-v1`，将完整有序�
 
 `ready` 表示已固化。整卷成绩字段为 `automatic_total_score`、`final_total_score`、`final_total_score_percent`、`final_level` 和 `task_type_scores`。未固化的分数、旧版本未保存的指标及不适用题型均返回 `null`；五类题型逐项读取已保存的 `task_type_summaries`。
 
+#### 测评有效性
+
+`PATCH /teacher/sessions/{session_id}/validity` 使用教师登录 Cookie 和 `X-CSRF-Token`。请求示例为 `{"valid":false,"reason":"现场备注"}`，原因可省略。已交卷或已完成的正式场次可标记无效，发送 `{"valid":true}` 可清除标记。重复标记保留首次操作者、时间和原因。进行中场次不能通过本接口修改有效性，已终止场次永久无效。标记操作与结算共用场次行锁，已交卷场次继续正常执行评价、复核与结算。
+
+教师场次列表、受测者测评历史、成绩及评分详情返回 `valid`、`invalidated_at`、`invalidated_by`、`invalid_reason`。列表、受测者历史和统计支持 `validity=ALL|VALID|INVALID`，默认 `ALL`。无效场次仍可查看其原有已固化成绩。
+
 #### 基础成绩统计
 
 `GET /teacher/sessions/statistics` 使用教师登录 Cookie，复用成绩列表筛选，统计全部匹配场次。响应禁止缓存，列表的分页参数不影响统计。
 
-- `overview` 分别返回档案去重人数、场次数、固化成绩场次数及其去重人数。无档案场次计入场次数和 `unlinked_session_count`。状态和进度分别计数，`PROCESSING` 沿用成绩列表口径，包含等待评价或结算的场次，`WAITING_REVIEW` 表示等待复核。
-- `groups` 仅统计已固化的正式成绩，按实际冻结学段组合、评分插件及版本分组。`assessment_grade_kind` 为 `SINGLE`、`MIXED` 或 `UNKNOWN`。每组返回评级计数，以及最终总分、百分制成绩和五个题型各自的 `mean` 与 `sample_count`。真实零分计入样本，缺失指标及不适用题型排除。没有有效样本时，均值为 `null`，样本数为零。
+- `overview` 分别返回档案去重人数、场次数、固化成绩场次数及其去重人数。无档案场次计入场次数和 `unlinked_session_count`。状态和进度分别计数，并另报有效及无效场次数、有效且已固化的场次数和去重人数。`PROCESSING` 沿用成绩列表口径，包含等待评价或结算的场次，`WAITING_REVIEW` 表示等待复核。
+- `groups` 仅统计有效且已固化的正式成绩，按实际冻结学段组合、评分插件及版本分组。`assessment_grade_kind` 为 `SINGLE`、`MIXED` 或 `UNKNOWN`。每组返回评级计数，以及最终总分、百分制成绩和五个题型各自的 `mean` 与 `sample_count`。真实零分计入样本，缺失指标及不适用题型排除。没有有效样本时，均值为 `null`，样本数为零。
 
 #### 导出成绩工作簿及播放录音
 
 `POST /teacher/sessions/export.xlsx` 使用教师登录 Cookie 和 `X-CSRF-Token`。JSON 请求二选一：
 
 - `{"session_ids":["<Session UUID>"]}` 导出指定场次，未知 ID 返回 404。
-- `{"filters":{"assessment_grade_level":"中班","status":"COMPLETED"}}` 按成绩列表的筛选条件导出全部匹配项；`{"filters":{}}` 表示无筛选。请求不接受分页字段。
+- `{"filters":{"assessment_grade_level":"中班","status":"COMPLETED"}}` 按成绩列表的筛选条件导出全部匹配项；`{"filters":{}}` 表示导出所有有效场次。可显式传入 `validity: "ALL"` 或 `"INVALID"`，按 Session ID 导出则保留选中的无效场次。请求不接受分页字段。
 
-下载包含「成绩总表」和「单题明细」两张表。未封卷只列冻结题目，已封卷可列受教师复核证据权限保护的作答、可信转录及评价。分数、评分维度和采用方式在正式结果固化后提供。无法完整写入 Excel 的单元格返回 422 和行号、列名。从 XLSX 打开录音链接时仍须在同一部署站点登录教师账号。
+下载包含「成绩总表」和「单题明细」两张表，均标明测评有效性，总表另列无效标记时间和原因。未封卷只列冻结题目，已封卷可列受教师复核证据权限保护的作答、可信转录及评价。分数、评分维度和采用方式在正式结果固化后提供。无法完整写入 Excel 的单元格返回 422 和行号、列名。从 XLSX 打开录音链接时仍须在同一部署站点登录教师账号。
 
 部署配置 `VNEXT_RESULT_EXPORT_BASE_URL` 为教师浏览器可访问的可信 HTTP(S) 基地址，可包含反向代理路径前缀，例如 `https://assessment.example.org`。当文件中需要录音链接而部署地址缺失或无效时返回 503。Excel 生成时只写入链接。教师点击链接后，`GET /teacher/sessions/{session_id}/reviews/{task_id}/evidence/recording` 校验封卷归属、录音身份和文件摘要。跟读及问答返回原录音；对话及口语表达按冻结顺序解码为 48 kHz 双声道 PCM WAV。合并需要由服务进程访问现有 FFmpeg，临时文件在请求结束时清理。
 

@@ -52,6 +52,10 @@ def test_empty_statistics_and_teacher_permissions(db, client):
                 "TERMINATED": 0,
             },
             "unlinked_session_count": 0,
+            "valid_session_count": 0,
+            "invalid_session_count": 0,
+            "valid_finalized_session_count": 0,
+            "valid_finalized_participant_count": 0,
         },
         "groups": [],
     }
@@ -184,6 +188,10 @@ def test_aggregate_sessions_and_people_separately(
             "TERMINATED": 0,
         },
         "unlinked_session_count": 2,
+        "valid_session_count": 9,
+        "invalid_session_count": 0,
+        "valid_finalized_session_count": 6,
+        "valid_finalized_participant_count": 1,
     }
     groups = {
         (tuple(group["assessment_grade_levels"]), group["plugin_version"]): group

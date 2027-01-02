@@ -33,6 +33,10 @@ class Overview(BaseModel):
     finalized_participant_count: int
     progress_counts: dict[str, int]
     unlinked_session_count: int
+    valid_session_count: int
+    invalid_session_count: int
+    valid_finalized_session_count: int
+    valid_finalized_participant_count: int
 
 
 class Average(BaseModel):
@@ -124,13 +128,13 @@ def session_statistics(
     readonly_snapshot(db)
     response.headers["Cache-Control"] = "no-store"
 
-    participants, finalized_participants = set(), set()
+    participants, finalized_participants, valid_finalized_participants = set(), set(), set()
     statuses = Counter(dict.fromkeys(("IN_PROGRESS", "INPUT_CLOSED", "COMPLETED", "TERMINATED"), 0))
     progress = Counter(
         dict.fromkeys(("IN_PROGRESS", "PROCESSING", "WAITING_REVIEW", "COMPLETED", "TERMINATED"), 0)
     )
     groups: dict[tuple[tuple[str, ...], str | None, str | None], _Group] = {}
-    unlinked = finalized_count = 0
+    unlinked = finalized_count = invalid_count = valid_finalized_count = 0
     for batch in session_result_batches(db, conditions):
         grades = frozen_paper_grades(db, {row.Paper.paper_id for row in batch})
         for row in batch:
@@ -141,10 +145,16 @@ def session_statistics(
                 unlinked += 1
             else:
                 participants.add(view.participant.participant_id)
+            invalid_count += not view.valid
             if view.ready:
                 finalized_count += 1
                 if view.participant is not None:
                     finalized_participants.add(view.participant.participant_id)
+                if not view.valid:
+                    continue
+                valid_finalized_count += 1
+                if view.participant is not None:
+                    valid_finalized_participants.add(view.participant.participant_id)
                 key = (tuple(view.assessment_grade_levels), view.plugin_id, view.plugin_version)
                 if key not in groups:
                     groups[key] = _Group()
@@ -158,6 +168,10 @@ def session_statistics(
             finalized_participant_count=len(finalized_participants),
             progress_counts=dict(progress),
             unlinked_session_count=unlinked,
+            valid_session_count=statuses.total() - invalid_count,
+            invalid_session_count=invalid_count,
+            valid_finalized_session_count=valid_finalized_count,
+            valid_finalized_participant_count=len(valid_finalized_participants),
         ),
         groups=[
             groups[key].view(*key)

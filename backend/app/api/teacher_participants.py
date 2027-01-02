@@ -14,7 +14,13 @@ from sqlalchemy.orm import Session
 
 from app.api.teacher_api import get_db
 from app.api.teacher_auth import require_teacher
-from app.api.teacher_scoring import SessionPage, readonly_snapshot, session_page
+from app.api.teacher_scoring import (
+    SessionFilters,
+    SessionPage,
+    ValidityFilter,
+    readonly_snapshot,
+    session_page,
+)
 from app.participants.models import Participant
 from app.participants.schemas import ParticipantCreate, ProfileFields, ProfileText, RequiredText
 from app.participants.xlsx import Issue, read_xlsx, write_xlsx
@@ -244,8 +250,15 @@ def participant_sessions(
     db: Session = db_dependency,
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    validity: ValidityFilter = "ALL",
 ):
     readonly_snapshot(db)
     _participant(db, participant_id)
     response.headers["Cache-Control"] = "no-store"
-    return session_page(db, participant_id=participant_id, limit=limit, offset=offset)
+    return session_page(
+        db,
+        participant_id=participant_id,
+        limit=limit,
+        offset=offset,
+        filters=SessionFilters(validity=validity).conditions(),
+    )

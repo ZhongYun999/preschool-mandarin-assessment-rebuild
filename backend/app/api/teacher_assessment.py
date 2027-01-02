@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.api.teacher_api import get_audio_store, get_db
 from app.api.teacher_auth import Identity, require_admin, require_teacher
 from app.api.teacher_review import get_scoring_registry
+from app.api.teacher_scoring import SessionValidity
 from app.media.fixed_audio import AudioStore
 from app.papers.paper import Paper, PaperEntry
 from app.scoring.registry import Registry
@@ -332,16 +333,7 @@ def terminate_assessment(
 ):
     with db.begin():
         db.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
-        owner = db.scalar(
-            select(AssessmentSession)
-            .where(
-                AssessmentSession.session_id == session_id,
-                AssessmentSession.scope == TEACHER_MANAGEMENT_SCOPE,
-            )
-            .with_for_update()
-        )
-        if owner is None:
-            raise HTTPException(404, "Session not found")
+        owner = _lock_formal_session(db, session_id)
         if owner.status == "IN_PROGRESS":
             now = db.scalar(select(func.clock_timestamp()))
             owner.status = "TERMINATED"
@@ -352,5 +344,54 @@ def terminate_assessment(
         elif owner.status != "TERMINATED":
             raise HTTPException(409, "Session cannot be terminated")
         result = TerminatedSession.model_validate(owner)
+    response.headers["Cache-Control"] = "no-store"
+    return result
+
+
+def _lock_formal_session(db: Session, session_id: UUID) -> AssessmentSession:
+    owner = db.scalar(
+        select(AssessmentSession)
+        .where(
+            AssessmentSession.session_id == session_id,
+            AssessmentSession.scope == TEACHER_MANAGEMENT_SCOPE,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if owner is None:
+        raise HTTPException(404, "Session not found")
+    return owner
+
+
+class ValidityRequest(TerminateRequest):
+    valid: bool = Field(strict=True)
+
+
+class SessionValidityResult(SessionValidity):
+    session_id: UUID
+    status: str
+
+
+@session_router.patch("/{session_id}/validity", response_model=SessionValidityResult)
+def set_session_validity(
+    session_id: UUID,
+    body: ValidityRequest,
+    response: Response,
+    actor: Identity = teacher_dependency,
+    db: Session = db_dependency,
+):
+    with db.begin():
+        db.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+        owner = _lock_formal_session(db, session_id)
+        if owner.status == "IN_PROGRESS" or (owner.status == "TERMINATED" and body.valid):
+            raise HTTPException(409, "Session validity cannot be changed")
+        if body.valid != owner.valid:
+            if body.valid:
+                owner.invalidated_at = owner.invalidated_by = owner.invalid_reason = None
+            else:
+                owner.invalidated_at = db.scalar(select(func.clock_timestamp()))
+                owner.invalidated_by = actor.user_id
+                owner.invalid_reason = body.reason
+        result = SessionValidityResult.model_validate(owner)
     response.headers["Cache-Control"] = "no-store"
     return result
