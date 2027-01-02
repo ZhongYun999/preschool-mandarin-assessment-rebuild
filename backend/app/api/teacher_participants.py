@@ -4,9 +4,11 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import func, select
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
+from fastapi.encoders import jsonable_encoder
+from pydantic import BaseModel, ConfigDict, field_validator
+from sqlalchemy import Text, any_, bindparam, func, select
+from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -14,36 +16,11 @@ from app.api.teacher_api import get_db
 from app.api.teacher_auth import require_teacher
 from app.api.teacher_scoring import SessionPage, readonly_snapshot, session_page
 from app.participants.models import Participant
+from app.participants.schemas import ParticipantCreate, ProfileFields, ProfileText, RequiredText
+from app.participants.xlsx import XLSX_MEDIA_TYPE, Issue, UnrepresentableCell, read_xlsx, write_xlsx
 
 router = APIRouter(prefix="/teacher/participants", dependencies=[Depends(require_teacher)])
 db_dependency = Depends(get_db)
-
-
-def _nonblank(value: str) -> str:
-    value = value.strip()
-    if not value:
-        raise ValueError("A nonblank value is required")
-    return value
-
-
-ProfileText = Annotated[str, Field(pattern=r"^[^\x00]*$")]
-RequiredText = Annotated[ProfileText, AfterValidator(_nonblank)]
-
-
-class ProfileFields(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    grade_level: ProfileText | None = None
-    kindergarten: ProfileText | None = None
-    class_name: ProfileText | None = None
-    age: Annotated[int, Field(strict=True, ge=-(2**31), lt=2**31)] | None = None
-    gender: ProfileText | None = None
-    notes: ProfileText | None = None
-
-
-class ParticipantCreate(ProfileFields):
-    participant_code: RequiredText
-    name: RequiredText
 
 
 class ParticipantUpdate(ProfileFields):
@@ -95,19 +72,13 @@ def _save(db: Session, row: Participant) -> ParticipantView:
     return ParticipantView.model_validate(row)
 
 
-@router.get("", response_model=ParticipantPage)
-def participants(
-    response: Response,
-    db: Session = db_dependency,
+def participant_filters(
     participant_code: Annotated[RequiredText | None, Query()] = None,
     name: Annotated[ProfileText | None, Query()] = None,
     grade_level: Annotated[ProfileText | None, Query()] = None,
     kindergarten: Annotated[ProfileText | None, Query()] = None,
     class_name: Annotated[ProfileText | None, Query()] = None,
-    limit: int = Query(50, ge=1, le=100),
-    offset: int = Query(0, ge=0),
 ):
-    readonly_snapshot(db)
     filters = [
         column == value
         for column, value in (
@@ -120,6 +91,21 @@ def participants(
     ]
     if name is not None:
         filters.append(Participant.name.contains(name, autoescape=True))
+    return filters
+
+
+filters_dependency = Depends(participant_filters)
+
+
+@router.get("", response_model=ParticipantPage)
+def participants(
+    response: Response,
+    db: Session = db_dependency,
+    filters=filters_dependency,
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+):
+    readonly_snapshot(db)
     rows = db.scalars(
         select(Participant)
         .where(*filters)
@@ -144,6 +130,85 @@ def create_participant(body: ParticipantCreate, response: Response, db: Session 
         view = _save(db, row)
     response.headers["Cache-Control"] = "no-store"
     return view
+
+
+class ImportResult(BaseModel):
+    created_count: int
+
+
+def _xlsx_response(content: bytes, filename: str) -> Response:
+    return Response(
+        content,
+        media_type=XLSX_MEDIA_TYPE,
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+def _code_conflicts(codes, code_rows) -> list[Issue]:
+    return [
+        Issue(row, "participant_code", "already_exists", "儿童编号已存在")
+        for code in codes
+        for row in code_rows[code]
+    ]
+
+
+def _invalid_import(issues: list[Issue]) -> HTTPException:
+    issues.sort(key=lambda issue: (issue.row or 0, issue.field or "", issue.code))
+    return HTTPException(422, detail={"code": "invalid_excel", "issues": jsonable_encoder(issues)})
+
+
+@router.post("/import.xlsx", response_model=ImportResult, status_code=201)
+def import_participants(file: Annotated[UploadFile, File()], db: Session = db_dependency):
+    parsed = read_xlsx(file.file)
+    with db.begin():
+        if parsed.code_rows:
+            codes = bindparam("codes", list(parsed.code_rows), type_=ARRAY(Text))
+            existing = db.scalars(
+                select(Participant.participant_code).where(
+                    Participant.participant_code == any_(codes)
+                )
+            )
+            parsed.issues.extend(_code_conflicts(existing, parsed.code_rows))
+        if parsed.issues:
+            raise _invalid_import(parsed.issues)
+
+        if not parsed.profiles:
+            return ImportResult(created_count=0)
+
+        # Take unique index entries in code order across competing imports.
+        rows = sorted(parsed.profiles, key=lambda profile: profile.participant_code)
+        statement = (
+            insert(Participant)
+            .on_conflict_do_nothing(index_elements=[Participant.participant_code])
+            .returning(Participant.participant_code)
+        )
+        inserted = set(db.scalars(statement, [profile.model_dump() for profile in rows]))
+        if missing := parsed.code_rows.keys() - inserted:
+            # Another writer claimed a code after preflight. The exception rolls back this batch.
+            raise _invalid_import(_code_conflicts(missing, parsed.code_rows))
+    return ImportResult(created_count=len(inserted))
+
+
+@router.get("/export.xlsx")
+def export_participants(db: Session = db_dependency, filters=filters_dependency):
+    profiles = db.scalars(
+        select(Participant).where(*filters).order_by(Participant.participant_code)
+    )
+    try:
+        content = write_xlsx(profiles)
+    except UnrepresentableCell as exc:
+        raise HTTPException(
+            422, detail={"code": "invalid_excel", "issues": [jsonable_encoder(exc.issue)]}
+        ) from None
+    return _xlsx_response(content, "participants.xlsx")
+
+
+@router.get("/template.xlsx")
+def participant_template():
+    return _xlsx_response(write_xlsx(), "participants-template.xlsx")
 
 
 @router.get("/{participant_id}", response_model=ParticipantView)
