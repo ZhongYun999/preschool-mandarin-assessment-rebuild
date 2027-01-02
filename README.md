@@ -124,6 +124,14 @@ python -m app.workers.background settlement
 
 生产 Registry 已注册 `trial_2026 / 1.0.0`，教师发布试卷时可选择。插件覆盖五种题型的单题评分、教师覆盖和整卷汇总。ISE 合同仅支持跟读。三个学段从完整施测、正式 Worker、教师复核到成绩固化的集中验证由 SCORING-01E 完成。
 
+### 正式评价诊断与人工重试
+
+教师和管理员使用登录 Cookie，写请求附带 `X-CSRF-Token`。以下路径均以 `/teacher/sessions/{session_id}/evaluation` 为前缀。
+
+- `GET` 读取当前有效提交或封卷清单中的已调度评价任务。返回题目、提交、任务身份、来源版本、状态、安全错误码和 `allowed_actions`。Speaking 分段 ASR 另返回片段身份、题内顺序和操作身份。尚未调度的评价可在既有评分视图查看。
+- `POST /jobs/{job_id}/retry` 授权通用评价重试。Speaking 分段 ASR 使用 `POST /jobs/{job_id}/segments/{operation_id}/retry` 授权单个片段。
+- 两个 POST 均传入诊断返回的 `attempts` 作为 `expected_attempts`。`UNKNOWN` 还需显式传入 `accept_unknown: true`，表示接受可能重复收费。202 表示已转为等待，由评价 Worker 继续执行。状态变化、重复授权或过期执行返回 409，应重新查询。正式范围以外的场次及归属不匹配的任务或片段返回 404。成功的评价和片段会保留。
+
 ## 实时作答 Worker
 
 在 `backend` 目录、与 FastAPI 使用相同的后端环境时，单独启动 `python -m app.workers.interaction`。Worker 自动处理教师正式场次中的 Dialogue 逐轮 ASR、追问及 TTS，以及 Speaking 的过程 ASR、儿童主动求助文本及引导音频。每个进程按类别轮流处理，空闲时等待 1 秒。在不同进程中重复运行同一命令，可以并发推进独立场次。按 Ctrl+C 或发送 SIGTERM 正常停止，已开始的操作完成后退出，再次启动从数据库断点继续。FastAPI 可独立启动、停止及重启。
