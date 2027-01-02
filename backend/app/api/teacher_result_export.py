@@ -12,7 +12,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment
 from openpyxl.utils import get_column_letter
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import Uuid, any_, bindparam, func, select, tuple_
+from sqlalchemy import Uuid, any_, bindparam, func, select
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Session
 
@@ -24,7 +24,7 @@ from app.scoring.result_query import (
     formal_task_references,
     frozen_paper_grades,
     referenced_task_rows,
-    session_result_query,
+    session_result_batches,
 )
 from app.sessions.assessment_session import AssessmentSession
 from app.spreadsheets import XLSX_MEDIA_TYPE, UnrepresentableCell, write_cell
@@ -147,21 +147,6 @@ def _selection(db: Session, body: ExportRequest):
     return [selected]
 
 
-def _session_batches(db: Session, filters):
-    query = (
-        session_result_query()
-        .where(*filters)
-        .order_by(AssessmentSession.created_at.desc(), AssessmentSession.session_id.desc())
-        .limit(100)
-    )
-    rows = db.execute(query).all()
-    key = tuple_(AssessmentSession.created_at, AssessmentSession.session_id)
-    while rows:
-        yield rows
-        last = rows[-1].AssessmentSession
-        rows = db.execute(query.where(key < (last.created_at, last.session_id))).all()
-
-
 def _sheet(workbook, name, headers):
     sheet = workbook.create_sheet(name)
     sheet.append(headers)
@@ -266,7 +251,7 @@ def _workbook(db: Session, filters, request: Request) -> bytes:
         workbook.remove(workbook.active)
         summaries = _sheet(workbook, "成绩总表", _SUMMARY_HEADERS)
         details = _sheet(workbook, "单题明细", _TASK_HEADERS)
-        for batch in _session_batches(db, filters):
+        for batch in session_result_batches(db, filters):
             grades = frozen_paper_grades(db, {row.Paper.paper_id for row in batch})
             tasks = frozen_task_rows(db, batch)
             by_session = defaultdict(list)

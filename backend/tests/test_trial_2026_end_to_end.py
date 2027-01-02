@@ -863,6 +863,28 @@ def test_trial_2026_complete_assessment(db, bank, client, providers, monkeypatch
     }
     session_row = next(item for item in page["items"] if item["session_id"] == sid)
     assert session_row == {key: final[key] for key in session_row}
+    statistics = ok(
+        client.get(
+            "/teacher/sessions/statistics",
+            params={"assessment_grade_level": grade},
+            headers=AUTH,
+        )
+    )
+    assert statistics["overview"]["finalized_session_count"] == 1
+    assert statistics["overview"]["finalized_participant_count"] == 1
+    (group,) = statistics["groups"]
+    assert group["assessment_grade_level"] == grade
+    assert (group["plugin_id"], group["plugin_version"]) == ("trial_2026", "1.0.0")
+    assert group["final_total_score"] == {"mean": adopted_total, "sample_count": 1}
+    assert group["final_total_score_percent"] == {
+        "mean": result["total_score_percent"],
+        "sample_count": 1,
+    }
+    assert group["level_counts"][level] == 1 and sum(group["level_counts"].values()) == 1
+    assert group["task_type_scores"] == {
+        kind: {"mean": value, "sample_count": int(value is not None)}
+        for kind, value in final["task_type_scores"].items()
+    }
     assert [UUID(row["submission_id"]) for row in final["tasks"]] == submitted
     assert [row["position"] for row in final["tasks"]] == list(range(1, 11))
     first = final["tasks"][0]

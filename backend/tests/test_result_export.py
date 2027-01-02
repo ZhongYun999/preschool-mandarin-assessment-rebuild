@@ -232,6 +232,14 @@ def test_filtered_export_crosses_read_batches_with_stable_order(db, client, setu
     assert matching == sorted(ids, reverse=True)
     assert len(_rows(book["单题明细"])) == len(rows) * 2
     book.close()
+    statistics = client.get(
+        "/teacher/sessions/statistics",
+        headers=AUTH,
+        params={"paper_id": str(paper), "status": "IN_PROGRESS", "limit": 1, "offset": 100},
+    )
+    assert statistics.status_code == 200
+    assert statistics.json()["overview"]["session_count"] == len(rows)
+    assert statistics.json()["overview"]["unlinked_session_count"] == len(rows)
 
 
 def _recording(path, rate, channels, sample):
