@@ -173,6 +173,17 @@ Speaking 正式评价 Worker 独立核验 `speaking-input-v1`，将完整有序�
 - 转写标记来源。Speaking 优先展示同片段已有的正式识别，缺少时展示提交绑定的过程识别。没有可信转写时为 `null`，已确认的空转写为 `NO_TEXT`。
 - 录音 URL 位于证据路径下的 `/recordings/{recording_id}`。浏览器用教师登录 Cookie 读取，服务端逐次校验录音归属和内容摘要。场次未封卷、录音归属不匹配、文件丢失或损坏均返回 404。
 
+### 正式成绩查询
+
+教师或管理员使用登录 Cookie 读取以下接口，响应禁止缓存。
+
+- `GET /teacher/sessions` 保留 `limit` 和 `offset`，按场次创建时间、Session ID 降序返回。可组合使用 `participant_id`、`participant_code`、`name`、`kindergarten`、`class_name`、`grade_level`、`assessment_grade_level`、`paper_id`、`status`、`created_from` 和 `created_to`。姓名为字面子串匹配，其余档案文本为精确匹配。时间参数使用带时区的 ISO 8601，起点包含、终点不包含。
+- `GET /teacher/sessions/{session_id}/result` 保留原有详情字段，并返回列表的场次和成绩信息。已固化的单题结果包含冻结题目编号、修订与内容、选定提交、原自动维度、采用分及 `AUTO`、`CONFIRM` 或 `OVERRIDE`。复核决定以正式结果绑定的引用为准，覆盖后仍展示原自动维度。
+
+`participant` 展示当前档案，历史未知归属为 `null`。`assessment_grade_levels` 来自试卷引用的冻结修订，只有单一学段时才填写 `assessment_grade_level`。实际测评学段筛选匹配试卷中的任一冻结学段。场次的 `created_at` 为创建时间。
+
+`ready` 表示已固化。整卷成绩字段为 `automatic_total_score`、`final_total_score`、`final_total_score_percent`、`final_level` 和 `task_type_scores`。未固化的分数、旧版本未保存的指标及不适用题型均返回 `null`；五类题型逐项读取已保存的 `task_type_summaries`。
+
 ### 受测者档案与施测 Session
 
 教师和管理员使用同一登录 Cookie，写请求须附带 `X-CSRF-Token`。

@@ -271,7 +271,13 @@ def test_full_no_review(db, client, flow, required):
         client.get(scoring_url, headers=AUTH).json()["participant"]["name"]
         == changed.json()["name"]
     )
-    assert client.get(f"/teacher/sessions/{f['sid']}/result", headers=AUTH).json() == formal
+    updated_result = client.get(f"/teacher/sessions/{f['sid']}/result", headers=AUTH).json()
+    assert updated_result.pop("participant") == {
+        **formal.pop("participant"),
+        "name": "Updated test record",
+        "grade_level": "different-grade",
+    }
+    assert updated_result == formal
     calls = list(f["plugin"].calls)
     evaluate(db, f)
     assert not run_settlement_once(db, registry=f["registry"])["completed"]

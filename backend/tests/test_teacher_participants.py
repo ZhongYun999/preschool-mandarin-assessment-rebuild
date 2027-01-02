@@ -1,5 +1,6 @@
 """Participant profile and formal Session identity contracts."""
 
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -88,7 +89,7 @@ def test_profile_management_and_identity(db, client):
     assert client.get(url, headers=AUTH).json() == changed
 
 
-def test_formal_session_participant_binding_and_history(db, client, setup_api):
+def test_formal_session_participant_binding_and_history(db, client, setup_api, two_tasks):
     p = profile(client, "P1")
     paper_id = setup_api["paper_id"]
     with Session(db) as session:
@@ -139,7 +140,19 @@ def test_formal_session_participant_binding_and_history(db, client, setup_api):
     assert {row["session_id"] for row in p_history["items"]} == {sid, second}
     assert all(
         row["participant"]
-        == {"participant_id": p_id, "participant_code": p["participant_code"], "name": p["name"]}
+        == {
+            key: p[key]
+            for key in (
+                "participant_id",
+                "participant_code",
+                "name",
+                "grade_level",
+                "age",
+                "gender",
+                "kindergarten",
+                "class_name",
+            )
+        }
         for row in p_history["items"]
     )
     other_history = client.get(f"{PROFILES}/{other_id}/sessions", headers=AUTH).json()
@@ -148,7 +161,69 @@ def test_formal_session_participant_binding_and_history(db, client, setup_api):
     page = client.get("/teacher/sessions", params={"participant_id": p_id}, headers=AUTH)
     assert page.json() == p_history
     scoring = client.get(f"/teacher/sessions/{sid}/scoring", headers=AUTH)
-    assert scoring.json()["participant"] == p_history["items"][0]["participant"]
+    assert scoring.json()["participant"] == {
+        key: p[key] for key in ("participant_id", "participant_code", "name")
+    }
+    profile_change = {
+        "grade_level": "current-grade",
+        "kindergarten": "Test garden",
+        "class_name": "Class",
+        "gender": "example",
+        "age": 5,
+        "name": "Child %_ sample",
+    }
+    assert client.patch(f"{PROFILES}/{p_id}", headers=AUTH, json=profile_change).status_code == 200
+    first, last = p_history["items"]
+    grade = next(iter(paper_grades))
+    filters = {
+        "participant_id": p_id,
+        "participant_code": " P1 ",
+        "name": "%_",
+        "kindergarten": profile_change["kindergarten"],
+        "class_name": profile_change["class_name"],
+        "grade_level": profile_change["grade_level"],
+        "assessment_grade_level": grade,
+        "paper_id": str(paper_id),
+        "status": "IN_PROGRESS",
+        "created_from": last["created_at"],
+        "created_to": (
+            datetime.fromisoformat(first["created_at"]) + timedelta(microseconds=1)
+        ).isoformat(),
+    }
+    page = client.get(
+        "/teacher/sessions", params={**filters, "limit": 1, "offset": 1}, headers=AUTH
+    )
+    assert page.status_code == 200 and page.headers["cache-control"] == "no-store"
+    (item,) = page.json()["items"]
+    assert item["session_id"] == last["session_id"]
+    assert page.json()["total"] == 2
+    assert item["assessment_grade_level"] == grade
+    assert all(item["participant"][key] == value for key, value in profile_change.items())
+    assert not item["ready"] and item["automatic_total_score"] is None
+    assert item["final_total_score"] is None and item["final_total_score_percent"] is None
+    assert item["final_level"] is None and all(
+        value is None for value in item["task_type_scores"].values()
+    )
+    for key, value in (
+        ("assessment_grade_level", "current-grade"),
+        ("grade_level", grade),
+        ("paper_id", str(uuid4())),
+        ("status", "COMPLETED"),
+    ):
+        assert (
+            client.get("/teacher/sessions", params={**filters, key: value}, headers=AUTH).json()[
+                "total"
+            ]
+            == 0
+        )
+    exclusive = client.get(
+        "/teacher/sessions",
+        params={**filters, "created_to": first["created_at"]},
+        headers=AUTH,
+    ).json()
+    assert [item["session_id"] for item in exclusive["items"]] == [last["session_id"]]
+    legacy = client.get(f"/teacher/sessions/{two_tasks[0]['session_id']}/result", headers=AUTH)
+    assert legacy.json()["participant"] is None and legacy.headers["cache-control"] == "no-store"
 
     credential = access(issue(client, sid))
     child = client.get(f"/assessment/sessions/{sid}", headers=credential)

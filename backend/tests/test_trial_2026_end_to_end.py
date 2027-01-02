@@ -13,7 +13,7 @@ import httpx
 import pytest
 import test_qa_http as recording_http
 import websocket
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 from test_assessment_http import access, create_body, issue
 from test_dashscope_asr import body as asr_response
@@ -816,9 +816,53 @@ def test_trial_2026_complete_assessment(db, bank, client, providers, monkeypatch
             assert not reply["final_result_created"]
         reply = teacher_decision(client, endpoint, selected[-1], 3, "OVERRIDE", override_value=4.5)
         assert reply["final_result_created"]
-    final = ok(client.get(endpoint + "/result", headers=AUTH))
+    statements = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement.lstrip().split(None, 1)[0].upper())
+
+    event.listen(db, "before_cursor_execute", capture)
+    try:
+        final_response = client.get(endpoint + "/result", headers=AUTH)
+        page = ok(
+            client.get("/teacher/sessions", params={"assessment_grade_level": grade}, headers=AUTH)
+        )
+    finally:
+        event.remove(db, "before_cursor_execute", capture)
+    assert set(statements) == {"SET", "SELECT"} and statements.count("SELECT") <= 10
+    assert final_response.headers["cache-control"] == "no-store"
+    final = ok(final_response)
     assert final["ready"] and final["status"] == "COMPLETED"
     result = final["paper_score"]["result"]["value"]
+    assert final["paper_name"] == published["name"]
+    assert final["assessment_grade_level"] == grade
+    assert final["assessment_grade_levels"] == [grade]
+    assert final["participant"]["participant_id"] == create["participant_id"]
+    assert final["automatic_total_score"] == auto_total
+    assert final["final_total_score"] == result["total_score"]
+    assert final["final_total_score_percent"] == result["total_score_percent"]
+    assert final["final_level"] == result["level"]
+    stored_type_scores = {
+        part["task_type"]: part["score"] for part in result["task_type_summaries"]
+    }
+    assert len(final["task_type_scores"]) == 5
+    assert final["task_type_scores"] == {
+        kind: stored_type_scores.get(kind)
+        for kind in ("instruction", "repetition", "qa", "dialogue", "speaking")
+    }
+    session_row = next(item for item in page["items"] if item["session_id"] == sid)
+    assert session_row == {key: final[key] for key in session_row}
+    assert [UUID(row["submission_id"]) for row in final["tasks"]] == submitted
+    assert [row["position"] for row in final["tasks"]] == list(range(1, 11))
+    first = final["tasks"][0]
+    evidence = ok(client.get(review_url(endpoint, flow["tasks"][0]), headers=AUTH))
+    assert first["task_code"] == f"{paper}-0"
+    assert first["task_revision_id"] == evidence["task_revision_id"]
+    assert first["content"]["prompt_text"] == evidence["prompt_text"]
+    assert first["content"]["images"] == evidence["images"]
+    assert first["adoption"] == "AUTO" and first["review_decision"] is None
+    assert first["adopted_score"] == expected_scores[0]
+    assert final["tasks"][5]["content"]["reference_text"] == "小 猫"
     assert (result["total_score"], result["total_score_percent"], result["level"]) == (
         adopted_total,
         round(adopted_total * 20, 2),
@@ -832,6 +876,17 @@ def test_trial_2026_complete_assessment(db, bank, client, providers, monkeypatch
         assert final["tasks"][-1]["effective_score"]["value"] == {"score": 4.5}
         assert final["tasks"][-1]["automatic_score"]["result"]["value"]["score"] == 3.75
         assert final["tasks"][5]["effective_score"]["value"]["score"] == 3.75
+        override = final["tasks"][-1]
+        assert override["adoption"] == "OVERRIDE" and override["adopted_score"] == 4.5
+        assert (
+            override["automatic_dimensions"]
+            == override["automatic_score"]["result"]["value"]["dimensions"]
+        )
+        assert override["review_decision"]["decision_id"] == override["review_decision_id"]
+        assert override["review_decision"]["revision"] == 4
+        confirm = final["tasks"][5]
+        assert confirm["adoption"] == "CONFIRM" and confirm["adopted_score"] == 3.75
+        assert confirm["review_decision"]["revision"] == 1
     assert len(task_calls) == len(set(task_calls)) == 10
     assert paper_calls == [10] * (5 if grade == "中班" else 1)
     assert not any(

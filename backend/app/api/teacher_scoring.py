@@ -3,13 +3,14 @@
 import math
 import re
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, ConfigDict
-from sqlalchemy import exists, func, select, text
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
+from sqlalchemy.sql import ColumnElement
 
 from app.api.teacher_api import get_db
 from app.api.teacher_auth import require_scoring_access
@@ -24,10 +25,17 @@ from app.scoring.models import (
     ReviewDecision,
     ReviewedPaperScore,
 )
+from app.scoring.result_query import (
+    formal_task_rows,
+    frozen_paper_grades,
+    paper_has_grade,
+    session_result_query,
+)
 from app.scoring.review_policy import PolicyUndetermined, sample_task, validate_policy
 from app.sessions.assessment_session import AssessmentSession, SessionTask
 from app.sessions.close_manifest import CloseManifest, CloseManifestEntry
 from app.sessions.submission import Submission
+from app.taskbank.import_service import SLOT_COLUMNS
 from app.taskbank.models import TaskRevision
 
 router = APIRouter(prefix="/teacher", dependencies=[Depends(require_scoring_access)])
@@ -42,13 +50,32 @@ class ParticipantIdentity(BaseModel):
     name: str
 
 
+class ResultParticipant(ParticipantIdentity):
+    grade_level: str | None
+    age: int | None
+    gender: str | None
+    kindergarten: str | None
+    class_name: str | None
+
+
 class SessionSummary(BaseModel):
-    participant: ParticipantIdentity | None
+    participant: ResultParticipant | None
     session_id: UUID
     paper_id: UUID
+    paper_name: str
+    assessment_grade_level: str | None
+    assessment_grade_levels: list[str]
     status: str
     created_at: datetime
     progress: str
+    plugin_id: str | None
+    plugin_version: str | None
+    ready: bool
+    automatic_total_score: int | float | None
+    final_total_score: int | float | None
+    final_total_score_percent: int | float | None
+    final_level: str | None
+    task_type_scores: dict[str, int | float | None]
 
 
 class SessionPage(BaseModel):
@@ -135,28 +162,39 @@ class ReviewsView(BaseModel):
     diagnostics: list[str]
 
 
+class ResultTaskContent(BaseModel):
+    prompt_text: str
+    guide_text: str | None
+    material_description: str | None
+    reference_text: str | None
+    images: dict[str, str]
+
+
 class ResultTask(BaseModel):
     session_task_id: UUID
     paper_entry_id: UUID
+    task_code: str
+    task_revision_id: UUID
+    grade_level: str
     position: int
     task_type: str
+    content: ResultTaskContent
     submission_id: UUID
     automatic_score: ScoreView
+    automatic_dimensions: dict[str, int | float] | None
     effective_score: SafeResult
+    adopted_score: int | float | None
+    adoption: Literal["AUTO", "CONFIRM", "OVERRIDE"]
     review_decision_id: UUID | None
     review_revision: int | None
+    review_decision: DecisionView | None
 
 
-class ResultView(BaseModel):
-    session_id: UUID
-    status: str
-    ready: bool
+class ResultView(SessionSummary):
     result_id: UUID | None = None
     manifest_id: UUID | None = None
-    plugin_id: str | None = None
-    plugin_version: str | None = None
     paper_score: PaperScoreView | None = None
-    tasks: list[ResultTask] = []
+    tasks: list[ResultTask] = Field(default_factory=list)
 
 
 # Only recognized score fields and specified categorical values are exposed.
@@ -303,75 +341,147 @@ def owner_or_404(db, sid):
     return owner
 
 
+FilterText = Annotated[str, Query(pattern=r"^[^\x00]*$")]
+
+
 @router.get("/sessions", response_model=SessionPage)
 def sessions(
     response: Response,
     db: Session = db_dependency,
     status: Literal["IN_PROGRESS", "INPUT_CLOSED", "COMPLETED"] | None = None,
     participant_id: UUID | None = None,
+    participant_code: FilterText | None = None,
+    name: FilterText | None = None,
+    kindergarten: FilterText | None = None,
+    class_name: FilterText | None = None,
+    grade_level: FilterText | None = None,
+    assessment_grade_level: FilterText | None = None,
+    paper_id: UUID | None = None,
+    created_from: AwareDatetime | None = None,
+    created_to: AwareDatetime | None = None,
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
 ):
+    if created_from is not None and created_to is not None and created_from > created_to:
+        raise HTTPException(422, "Invalid session creation time range")
+    filters = [
+        column == value
+        for column, value in (
+            (
+                Participant.participant_code,
+                participant_code.strip() if participant_code is not None else None,
+            ),
+            (Participant.kindergarten, kindergarten),
+            (Participant.class_name, class_name),
+            (Participant.grade_level, grade_level),
+            (AssessmentSession.paper_id, paper_id),
+        )
+        if value is not None
+    ]
+    if name is not None:
+        filters.append(Participant.name.contains(name, autoescape=True))
+    if assessment_grade_level is not None:
+        filters.append(paper_has_grade(assessment_grade_level))
+    if created_from is not None:
+        filters.append(AssessmentSession.created_at >= created_from)
+    if created_to is not None:
+        filters.append(AssessmentSession.created_at < created_to)
     readonly_snapshot(db)
     response.headers["Cache-Control"] = "no-store"
     return session_page(
-        db, participant_id=participant_id, status=status, limit=limit, offset=offset
+        db,
+        participant_id=participant_id,
+        status=status,
+        limit=limit,
+        offset=offset,
+        filters=filters,
+    )
+
+
+def _number(value):
+    return value if type(value) is int or (type(value) is float and math.isfinite(value)) else None
+
+
+def _paper_total(result: dict) -> int | float | None:
+    return _number(result.get("total_score", result.get("total")))
+
+
+def _session_summary(row, grades: list[str]) -> SessionSummary:
+    owner, paper = row.AssessmentSession, row.Paper
+    ready = row.FinalScoreResult is not None
+    automatic = row.AutomaticPaperScore
+    adopted = row.ReviewedPaperScore or automatic
+    payload = adopted.result if adopted is not None else {}
+    score_items = payload.get("task_type_summaries")
+    scores = {}
+    if isinstance(score_items, list):
+        scores = {
+            item["task_type"]: _number(item.get("score"))
+            for item in score_items
+            if isinstance(item, dict) and item.get("task_type") in _SAFE_LABELS["task_type"]
+        }
+    level = payload.get("level")
+    return SessionSummary(
+        participant=row.Participant,
+        session_id=owner.session_id,
+        paper_id=owner.paper_id,
+        paper_name=paper.name,
+        assessment_grade_level=grades[0] if len(grades) == 1 else None,
+        assessment_grade_levels=grades,
+        status=owner.status,
+        created_at=owner.created_at,
+        progress="COMPLETED"
+        if ready
+        else "WAITING_REVIEW"
+        if row.waiting_review
+        else "PROCESSING"
+        if row.input_closed
+        else "IN_PROGRESS",
+        plugin_id=adopted.plugin_id if adopted is not None else paper.scoring_plugin_id,
+        plugin_version=adopted.plugin_version
+        if adopted is not None
+        else paper.scoring_plugin_version,
+        ready=ready,
+        automatic_total_score=_paper_total(automatic.result) if automatic is not None else None,
+        final_total_score=_paper_total(payload),
+        final_total_score_percent=_number(payload.get("total_score_percent")),
+        final_level=level if level in _SAFE_LABELS["level"] else None,
+        task_type_scores={
+            task_type: scores.get(task_type) for task_type in _SAFE_LABELS["task_type"]
+        },
     )
 
 
 def session_page(
-    db: Session, *, participant_id: UUID | None, status: str | None, limit: int, offset: int
+    db: Session,
+    *,
+    participant_id: UUID | None,
+    status: str | None,
+    limit: int,
+    offset: int,
+    filters: tuple[ColumnElement[bool], ...] | list[ColumnElement[bool]] = (),
 ) -> SessionPage:
-    has_decision = exists(
-        select(ReviewDecision.decision_id)
-        .where(
-            ReviewDecision.manifest_id == PendingReview.manifest_id,
-            ReviewDecision.session_task_id == PendingReview.session_task_id,
-        )
-        .correlate(PendingReview)
-    )
-    waiting_review = exists(
-        select(PendingReview.review_id)
-        .join(CloseManifest, CloseManifest.manifest_id == PendingReview.manifest_id)
-        .where(CloseManifest.session_id == AssessmentSession.session_id, ~has_decision)
-    )
-    query = select(
-        AssessmentSession,
-        Participant,
-        exists().where(CloseManifest.session_id == AssessmentSession.session_id),
-        exists().where(FinalScoreResult.session_id == AssessmentSession.session_id),
-        waiting_review,
-    ).outerjoin(Participant, Participant.participant_id == AssessmentSession.participant_id)
-    filters = []
+    conditions = list(filters)
     if status is not None:
-        filters.append(AssessmentSession.status == status)
+        conditions.append(AssessmentSession.status == status)
     if participant_id is not None:
-        filters.append(AssessmentSession.participant_id == participant_id)
-    count = select(func.count()).select_from(AssessmentSession).where(*filters)
+        conditions.append(AssessmentSession.participant_id == participant_id)
+    count = (
+        select(func.count())
+        .select_from(AssessmentSession)
+        .outerjoin(Participant, Participant.participant_id == AssessmentSession.participant_id)
+        .where(*conditions)
+    )
     rows = db.execute(
-        query.where(*filters)
+        session_result_query()
+        .where(*conditions)
         .order_by(AssessmentSession.created_at.desc(), AssessmentSession.session_id.desc())
         .limit(limit)
         .offset(offset)
     ).all()
+    grades = frozen_paper_grades(db, {row.Paper.paper_id for row in rows})
     return SessionPage(
-        items=[
-            SessionSummary(
-                participant=participant,
-                session_id=o.session_id,
-                paper_id=o.paper_id,
-                status=o.status,
-                created_at=o.created_at,
-                progress="COMPLETED"
-                if done
-                else "WAITING_REVIEW"
-                if waiting
-                else "PROCESSING"
-                if closed
-                else "IN_PROGRESS",
-            )
-            for o, participant, closed, done, waiting in rows
-        ],
+        items=[_session_summary(row, grades.get(row.Paper.paper_id, [])) for row in rows],
         total=db.scalar(count),
         limit=limit,
         offset=offset,
@@ -709,64 +819,75 @@ def reviews(session_id: UUID, db: Session = db_dependency):
     )
 
 
-@router.get("/sessions/{session_id}/result", response_model=ResultView)
-def result(session_id: UUID, db: Session = db_dependency):
-    readonly_snapshot(db)
-    owner = owner_or_404(db, session_id)
-    final = db.scalar(select(FinalScoreResult).where(FinalScoreResult.session_id == session_id))
-    if owner.status != "COMPLETED" or final is None:
-        return ResultView(session_id=session_id, status=owner.status, ready=False)
-    automatic = db.get(AutomaticPaperScore, final.paper_score_id)
-    reviewed = (
-        db.get(ReviewedPaperScore, final.reviewed_paper_score_id)
-        if final.reviewed_paper_score_id
+def _result_task(score, entry, revision, task, decision) -> ResultTask:
+    automatic = score_view(score)
+    automatic_payload = automatic.result.value
+    dimensions = (
+        automatic_payload.get("dimensions", automatic_payload.get("dimension_scores"))
+        if isinstance(automatic_payload, dict)
         else None
     )
-    paper_score = reviewed or automatic
-    references = (
-        reviewed.inputs
-        if reviewed
-        else [
-            {"task_score_id": score_id, "review_decision_id": None}
-            for score_id in automatic.task_score_ids
-        ]
+    effective = (
+        decision.effective_result if decision and decision.action == "OVERRIDE" else score.result
     )
-    result_tasks = []
-    for ref in references:
-        score = db.get(AutomaticTaskScore, UUID(ref["task_score_id"]))
-        decision = (
-            db.get(ReviewDecision, UUID(ref["review_decision_id"]))
-            if ref["review_decision_id"]
-            else None
-        )
-        task = db.get(SessionTask, score.session_task_id)
-        entry = db.get(PaperEntry, task.paper_entry_id)
-        effective = (
-            decision.effective_result
-            if decision and decision.action == "OVERRIDE"
-            else score.result
-        )
-        result_tasks.append(
-            ResultTask(
-                session_task_id=task.session_task_id,
-                paper_entry_id=entry.paper_entry_id,
-                position=entry.position,
-                task_type=db.get(TaskRevision, entry.task_revision_id).task_type,
-                submission_id=score.submission_id,
-                automatic_score=score_view(score),
-                effective_score=safe(effective),
-                review_decision_id=decision.decision_id if decision else None,
-                review_revision=decision.revision if decision else None,
-            )
-        )
+    images = f"/teacher/banks/{task.bank_id}/tasks/{task.task_id}/revisions/{revision.task_revision_id}/images"
+    return ResultTask(
+        session_task_id=score.session_task_id,
+        paper_entry_id=entry.paper_entry_id,
+        task_code=task.task_code,
+        task_revision_id=revision.task_revision_id,
+        grade_level=revision.grade_level,
+        position=entry.position,
+        task_type=revision.task_type,
+        content=ResultTaskContent(
+            prompt_text=revision.prompt_text,
+            guide_text=revision.guide_text,
+            material_description=revision.material_description,
+            reference_text=revision.reference_answer
+            if revision.task_type == "repetition"
+            else None,
+            images={
+                slot: f"{images}/{slot}"
+                for slot, column in SLOT_COLUMNS.items()
+                if getattr(revision, column) is not None
+            },
+        ),
+        submission_id=score.submission_id,
+        automatic_score=automatic,
+        automatic_dimensions={
+            key: value for key, raw in dimensions.items() if (value := _number(raw)) is not None
+        }
+        if isinstance(dimensions, dict)
+        else None,
+        effective_score=safe(effective),
+        adopted_score=_number(effective.get("score") if isinstance(effective, dict) else effective),
+        adoption=decision.action if decision else "AUTO",
+        review_decision_id=decision.decision_id if decision else None,
+        review_revision=decision.revision if decision else None,
+        review_decision=decision_view(decision),
+    )
+
+
+@router.get("/sessions/{session_id}/result", response_model=ResultView)
+def result(session_id: UUID, response: Response, db: Session = db_dependency):
+    readonly_snapshot(db)
+    row = db.execute(
+        session_result_query().where(AssessmentSession.session_id == session_id)
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    response.headers["Cache-Control"] = "no-store"
+    grades = frozen_paper_grades(db, {row.Paper.paper_id})
+    summary = _session_summary(row, grades.get(row.Paper.paper_id, [])).model_dump()
+    final = row.FinalScoreResult
+    if final is None:
+        return ResultView(**summary)
+
+    automatic, reviewed = row.AutomaticPaperScore, row.ReviewedPaperScore
     return ResultView(
-        session_id=session_id,
-        status=owner.status,
-        ready=True,
+        **summary,
         result_id=final.result_id,
         manifest_id=final.manifest_id,
-        plugin_id=paper_score.plugin_id,
-        plugin_version=paper_score.plugin_version,
-        paper_score=paper_view(paper_score),
-        tasks=result_tasks,
+        paper_score=paper_view(reviewed or automatic),
+        tasks=[_result_task(*task_row) for task_row in formal_task_rows(db, automatic, reviewed)],
     )
