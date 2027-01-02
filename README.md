@@ -166,6 +166,13 @@ Speaking 正式评价 Worker 独立核验 `speaking-input-v1`，将完整有序�
 
 教师和管理员使用各自登录会话执行复核；服务端从已认证用户取得稳定身份，客户端不能指定操作者。历史复核身份保持原样，详见 [AUTH-01](docs/design/AUTH_01_TEACHER_IDENTITY.md)。
 
+复核材料通过 `GET /teacher/sessions/{session_id}/reviews/{task_id}/evidence` 读取，`task_id` 使用教师评分视图中的 `session_task_id`。接口仅提供正式教师场次的封卷清单所选提交，已完成场次仍可查阅。响应包含冻结题干、引导语、材料和受保护的图片 URL，以及分类作答材料、已保存的自动分和白名单评价数值。
+
+- 选择题返回实际选项和正确选项。跟读返回冻结参考文本、录音、有效重听次数和已有 ISE 数值。
+- 问答返回正式录音和已有可信转写。对话按轮返回实际问题、录音、转写及重听次数。Speaking 按提交顺序返回片段录音、转写、实际交付的求助文本和相关计分事实。
+- 转写标记来源。Speaking 优先展示同片段已有的正式识别，缺少时展示提交绑定的过程识别。没有可信转写时为 `null`，已确认的空转写为 `NO_TEXT`。
+- 录音 URL 位于证据路径下的 `/recordings/{recording_id}`。浏览器用教师登录 Cookie 读取，服务端逐次校验录音归属和内容摘要。场次未封卷、录音归属不匹配、文件丢失或损坏均返回 404。
+
 ### 施测 Session 与访问凭据
 
 教师或管理员可调用 `POST /teacher/assessment/sessions`，提交 `paper_id`、稳定的 `create_request_id` 和 V1 `review_policy` 创建 Session。重复创建请求返回同一 Session，不签发或改变访问凭据；不同参数复用请求标识会冲突。新 Session 必须使用可解释的 V1 复核策略，既有历史策略的幂等重传保持原样。

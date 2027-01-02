@@ -4,6 +4,8 @@ import base64
 import json
 from collections import Counter
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -25,22 +27,32 @@ from test_speaking_submission import finish as finish_speaking
 from test_speaking_submission import policy
 from test_speaking_text_evaluation import RESULT as SPEAKING_RESULT
 from test_taskbank import CONTENT, write
+from test_taskbank_import import picture
 from test_teacher_api import AUTH
 from test_teacher_papers import AUDIO_CONFIG
 from test_trial_2026_integration import PLUGIN, make_draft
 from test_tts_worker import FINISHED, fake_client
 
+from app.api.teacher_api import get_image_store
+from app.api.teacher_auth import COOKIE_NAME, dummy_hash, token_digest
+from app.auth.models import AuthSession, User
 from app.evaluation import dialogue_text_contract, qa_formal_text_contract, speaking_text_contract
 from app.evaluation.models import EvaluationJob, RawEvaluation
 from app.evaluation.provider_config import save
 from app.evaluation.worker import authorize_retry
+from app.main import app
 from app.media.dashscope_tts import DashScopeSynthesizer
 from app.media.fixed_audio import AudioStore, prepare_audio
 from app.media.recording import Recording
+from app.media.recording_store import RecordingStore
 from app.papers.paper import EvaluationPlan
 from app.scoring.models import AutomaticPaperScore, AutomaticTaskScore, FinalScoreResult
+from app.sessions.assessment_session import AssessmentSession
 from app.sessions.close_manifest import CloseManifestEntry
 from app.sessions.submission import EvaluationIntent, Submission
+from app.taskbank.excel import ImageData
+from app.taskbank.image_store import ImageStore
+from app.taskbank.models import Asset
 from app.workers.background import build_evaluation_worker, settlement_once
 from app.workers.interaction import build_worker
 
@@ -363,11 +375,212 @@ def teacher_decision(client, endpoint, task, revision, action, **extra):
     )
 
 
+def review_fixture_images(db, tmp_path, monkeypatch):
+    store = ImageStore(tmp_path / "review-images")
+    monkeypatch.setitem(app.dependency_overrides, get_image_store, lambda: store)
+    assets = {}
+    with Session(db) as session, session.begin():
+        for slot, color in zip(
+            ("option_A", "option_B", "option_C", "question_image"),
+            ("red", "purple", "blue", "green"),
+            strict=True,
+        ):
+            data = picture(color)
+            image = ImageData(data, sha256(data).hexdigest(), "image/png")
+            asset = Asset(
+                storage_ref=store.put(image), sha256=image.sha256, media_type=image.media_type
+            )
+            session.add(asset)
+            session.flush()
+            assets[slot] = asset.asset_id
+    return {
+        "instruction": {key: value for key, value in assets.items() if key.startswith("option_")},
+        "qa": {"question_image": assets["question_image"]},
+        "speaking": {"question_image": assets["question_image"]},
+    }
+
+
+def review_url(endpoint, task):
+    return f"{endpoint}/reviews/{task['session_task_id']}/evidence"
+
+
+def assert_review_materials(db, client, endpoint, initial, headers, old_submission):
+    views = []
+    for index in (0, 5, 8, 9):
+        task = initial["tasks"][index]
+        url = review_url(endpoint, task)
+        response = client.get(url, headers=AUTH)
+        evidence = ok(response)
+        assert response.headers["Cache-Control"] == "no-store"
+        assert evidence["submission_id"] == task["submission_id"]
+        assert evidence["manifest_id"] == initial["manifest_id"]
+        assert evidence["automatic_score"] == task["automatic_score"]
+        assert evidence["revision_version"] == 1
+        for key in (
+            "storage_ref",
+            "input_refs",
+            "execution_snapshot",
+            "system_prompt",
+            "scoring_instruction",
+            "offline-",
+        ):
+            assert key not in response.text
+        assert client.get(url, headers=headers).status_code == 401
+        views.append(evidence)
+
+    instruction, repetition, dialogue, open_task = views
+    assert instruction["prompt_text"] == CONTENT.prompt_text
+    assert instruction["answer"] == {
+        "task_type": "instruction",
+        "selected_choice_id": "A",
+        "correct_choice_id": "A",
+        "replay_count": 2,
+    }
+    assert set(instruction["images"]) == {"option_A", "option_B", "option_C"}
+    assert client.get(instruction["images"]["option_A"], headers=AUTH).content == picture("red")
+    assert client.get(instruction["images"]["option_A"], headers=headers).status_code == 401
+    assert repetition["answer"]["reference_text"] == "小 猫"
+    assert repetition["answer"]["replay_count"] == 2
+    ise = repetition["evaluations"][0]
+    assert ise["source"] == "iflytek-ise" and ise["values"]["total_score"] == 85
+    repetition_audio = repetition["answer"]["recording"]
+    assert client.get(repetition_audio["url"], headers=AUTH).content == pcm((4096, 9600)).getvalue()
+
+    turns = dialogue["answer"]["turns"]
+    assert [row["position"] for row in turns] == [1, 2]
+    assert [row["question"] for row in turns] == [CONTENT.prompt_text, "它在做什么？"]
+    assert [row["source"] for row in turns] == ["PRESET", "LLM"]
+    assert [row["replay_count"] for row in turns] == [2, 1]
+    assert all(row["transcript"]["source"] == "PROCESS_ASR" for row in turns)
+    for row, (sample, length) in zip(turns, ((4096, 6400), (20000, 12800)), strict=True):
+        url = row["recording"]["url"]
+        response = client.get(url, headers=AUTH)
+        assert response.content == pcm((sample, length)).getvalue()
+        assert response.headers["content-type"] == "audio/wav"
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
+        assert client.get(url, headers=headers).status_code == 401
+        assert (
+            client.get(url.replace(initial["session_id"], str(uuid4())), headers=AUTH).status_code
+            == 404
+        )
+        assert (
+            client.get(
+                url.replace(dialogue["session_task_id"], repetition["session_task_id"]),
+                headers=AUTH,
+            ).status_code
+            == 404
+        )
+    assert set(next(row for row in dialogue["evaluations"] if row["turns"])["turns"]) == {"1", "2"}
+    assert client.get(open_task["images"]["question_image"], headers=AUTH).content == picture(
+        "green"
+    )
+    assert open_task["material_description"] == "复核材料"
+    answer = open_task["answer"]
+    if answer["task_type"] == "qa":
+        assert answer["transcript"] == {
+            "source": "FORMAL_ASR",
+            "status": "TEXT",
+            "text": "合成语音的转写",
+        }
+        assert (
+            client.get(answer["recording"]["url"], headers=AUTH).content
+            == pcm((4096, 9600)).getvalue()
+        )
+        assert {row["source"] for row in open_task["evaluations"]} == {
+            "qa-text-evaluation",
+            "local-qa-acoustic",
+        }
+    else:
+        assert answer["effective_help_count"] == 1
+        assert [row["text"] for row in answer["delivered_help"]] == [VOICE]
+        assert [row["position"] for row in answer["segments"]] == [1, 2]
+        for row, (sample, length) in zip(
+            answer["segments"], ((4096, 9600), (8192, 12800)), strict=True
+        ):
+            assert row["transcript"]["source"] == "FORMAL_ASR"
+            assert (
+                client.get(row["recording"]["url"], headers=AUTH).content
+                == pcm((sample, length)).getvalue()
+            )
+
+    if old_submission:
+        with Session(db) as session:
+            paper_id = session.get(AssessmentSession, UUID(initial["session_id"])).paper_id
+        token = "review-evidence-fixture-teacher"
+        with Session(db) as session, session.begin():
+            teacher = User(
+                username="evidence-teacher",
+                display_name="测试教师",
+                password_hash=dummy_hash,
+                role="teacher",
+                is_active=True,
+            )
+            session.add(teacher)
+            session.flush()
+            session.add(
+                AuthSession(
+                    user_id=teacher.user_id,
+                    token_digest=token_digest(token),
+                    expires_at=datetime.now(UTC) + timedelta(hours=1),
+                )
+            )
+        teacher_cookie = {"Cookie": f"{COOKIE_NAME}={token}"}
+        assert (
+            client.get(
+                review_url(endpoint, initial["tasks"][5]), headers=teacher_cookie
+            ).status_code
+            == 200
+        )
+        assert client.get(repetition_audio["url"], headers=teacher_cookie).status_code == 200
+        assert client.get(repetition_audio["url"]).status_code == 401
+        other_session = ok(
+            client.post(
+                "/teacher/assessment/sessions",
+                headers=AUTH,
+                json=create_body(paper_id, "other-review-session"),
+            )
+        )["session_id"]
+        assert (
+            client.get(
+                repetition_audio["url"].replace(initial["session_id"], other_session), headers=AUTH
+            ).status_code
+            == 404
+        )
+        with Session(db) as session:
+            old_recording_id = session.get(Submission, old_submission).inputs["recording_id"]
+            old_raw_ids = session.scalars(
+                select(RawEvaluation.evaluation_id).where(
+                    RawEvaluation.submission_id == old_submission
+                )
+            ).all()
+            recording = session.get(Recording, UUID(turns[1]["recording"]["recording_id"]))
+            file = RecordingStore().path(recording.storage_ref, recording.sha256)
+        assert old_raw_ids and ise["evaluation_id"] not in {str(raw) for raw in old_raw_ids}
+        old_url = repetition_audio["url"].replace(
+            repetition_audio["recording_id"], old_recording_id
+        )
+        assert client.get(old_url, headers=AUTH).status_code == 404
+        url = turns[1]["recording"]["url"]
+        data = file.read_bytes()
+        file.write_bytes(b"bad audio bytes")
+        try:
+            assert client.get(url, headers=AUTH).status_code == 404
+            file.unlink()
+            response = client.get(url, headers=AUTH)
+            assert response.status_code == 404 and str(file) not in response.text
+            assert (
+                ok(client.get(review_url(endpoint, initial["tasks"][8]), headers=AUTH)) == dialogue
+            )
+        finally:
+            file.write_bytes(data)
+
+
 @pytest.mark.parametrize("grade", ["小班", "中班", "大班"])
-def test_trial_2026_complete_assessment(db, bank, client, providers, monkeypatch, grade):
+def test_trial_2026_complete_assessment(db, bank, client, providers, monkeypatch, grade, tmp_path):
     if grade == "大班":
         monkeypatch.setenv("TRIAL_2026_SPEAKING_TEXT_MODEL", "deepseek-flash")
-    paper, version = make_draft(db, bank, grade, dialogue_rounds=2)
+    images = review_fixture_images(db, tmp_path, monkeypatch)
+    paper, version = make_draft(db, bank, grade, dialogue_rounds=2, review_images=images)
     published = ok(
         client.post(
             f"/teacher/papers/{paper}/publish", headers=AUTH, json={"expected_version": version}
@@ -382,6 +595,12 @@ def test_trial_2026_complete_assessment(db, bank, client, providers, monkeypatch
 
     if grade == "小班":
         # Publication has already frozen the word target and all ASR parameters.
+        write(
+            db,
+            bank,
+            replace(CONTENT, prompt_text="新版题干", reference_answer="C"),
+            code=f"{paper}-0",
+        )
         write(db, bank, replace(CONTENT, reference_answer="新版本不会被读出"), code=f"{paper}-5")
         with Session(db) as session, session.begin():
             save(
@@ -469,6 +688,7 @@ def test_trial_2026_complete_assessment(db, bank, client, providers, monkeypatch
 
     monkeypatch.setattr(PLUGIN, "score_task", score_task)
     monkeypatch.setattr(PLUGIN, "score_paper", score_paper)
+    assert client.get(review_url(endpoint, flow["tasks"][0]), headers=AUTH).status_code == 404
     ok(client.post(root + "/close", headers=headers, json={"close_request_id": "final-input"}))
     state = ok(client.get(root, headers=headers))
     assert state["status"] == "INPUT_CLOSED" and all(
@@ -484,6 +704,15 @@ def test_trial_2026_complete_assessment(db, bank, client, providers, monkeypatch
     assert not ok(client.get(root, headers=headers))["final_result_available"]
     assert not ok(client.get(endpoint + "/result", headers=AUTH))["ready"]
     assert client.get(endpoint + "/scoring", headers=headers).status_code == 401
+    if grade == "小班":
+        waiting = ok(client.get(review_url(endpoint, flow["tasks"][9]), headers=AUTH))
+        assert waiting["answer"]["transcript"] is None and waiting["automatic_score"] is None
+    else:
+        waiting = ok(client.get(review_url(endpoint, flow["tasks"][9]), headers=AUTH))
+        assert [part["transcript"]["source"] for part in waiting["answer"]["segments"]] == [
+            "PROCESS_ASR",
+            "PROCESS_ASR",
+        ]
 
     providers.formal = True
     worker = build_evaluation_worker(db)
@@ -570,6 +799,7 @@ def test_trial_2026_complete_assessment(db, bank, client, providers, monkeypatch
             assert value["support"]["applied_deduction"] == 0.25
     with Session(db) as session:
         initial_evidence = stored_evidence(session)
+    assert_review_materials(db, client, endpoint, initial, headers, old_submission)
     if grade == "中班":
         assert not ok(client.get(endpoint + "/result", headers=AUTH))["ready"]
         assert not ok(client.get(root, headers=headers))["final_result_available"]
