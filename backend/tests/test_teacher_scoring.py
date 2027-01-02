@@ -49,6 +49,10 @@ def test_unclosed_and_final_no_review(db, client, two_tasks, tmp_path):
     out = client.get(f"/teacher/sessions/{sid}/result", headers=AUTH).json()
     assert out["ready"] is True and out["manifest_id"] == str(mid)
     assert out["paper_score"]["result"]["value"] == {"total": 1}
+    assert out["participant"] is None
+    assert out["automatic_total_score"] == out["final_total_score"] == 1
+    assert out["final_total_score_percent"] is None and out["final_level"] is None
+    assert all(score is None for score in out["task_type_scores"].values())
     assert [t["position"] for t in out["tasks"]] == [1, 2]
     assert sorted(t["automatic_score"]["result"]["value"]["score"] for t in out["tasks"]) == [0, 1]
     assert plugin.calls == calls
