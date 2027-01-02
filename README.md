@@ -189,6 +189,14 @@ Speaking 正式评价 Worker 独立核验 `speaking-input-v1`，将完整有序�
 
 `GET /teacher/sessions` 支持按 `participant_id` 筛选。教师场次列表及 `GET /teacher/sessions/{session_id}/scoring` 中的 `participant` 返回 UUID、当前编号和姓名。迁移 `0033_participants` 保留旧场次，未知归属为 `null`，旧请求仍可按原参数重传。迁移不会自动补绑，已有档案时拒绝降级以保留数据。
 
+#### XLSX 批量导入与导出
+
+- `GET /teacher/participants/template.xlsx` 下载空白模板。模板、导入和导出均使用一张工作表，首行按顺序填写「儿童编号、姓名、学段、幼儿园、班级、年龄、性别、备注」。儿童编号和姓名必填，年龄使用整数单元格，可选字段留空即可。
+- `POST /teacher/participants/import.xlsx` 使用 multipart 的 `file` 字段并附带 `X-CSRF-Token`。儿童编号须实际保存为文本，例如 `00017`。已保存为数值的编号须在原文件中修正。成功返回 201 和 `{"created_count":2}`，全空数据行忽略。校验失败返回 422，`detail.issues` 包含 Excel 行号 `row`、字段 `field`、错误码 `code` 和原因 `message`，文件级错误的行号为 `null`。文件内重号、已有编号或并发冲突都会使整批回滚。
+- `GET /teacher/participants/export.xlsx` 下载全部档案，或按档案列表的五个条件筛选，忽略 `limit` 和 `offset`。文本按字面值写入，空字段留空。无法完整写入 Excel 单元格的档案会返回带位置的 422，避免截断。
+
+#### 施测访问凭据
+
 管理方调用 `POST /teacher/assessment/sessions/{session_id}/access-token` 明确签发高熵 Session Bearer Token。明文只在这次响应中返回，数据库仅保存摘要，响应禁止缓存；通过受控渠道将 Token 交给施测端，不将其写入 URL、日志或仓库。每次调用都是**追加签发**：之前的 Token 继续有效，不隐式轮换或限制设备数量。若响应丢失或 Token 遗失，管理方再次签发新的 Token；数据库无法恢复旧明文。签发响应包含 `credential_id`，用于管理该凭据。
 
 凭据泄漏时，教师或管理员登录后调用 `GET /teacher/assessment/sessions/{session_id}/access-tokens` 查询凭据身份、签发与撤销时间和有效状态；响应不包含 Token 或摘要。确认单个泄漏凭据时，调用 `POST /teacher/assessment/sessions/{session_id}/access-tokens/{credential_id}/revoke` 撤销；无法识别泄漏凭据时，调用 `POST /teacher/assessment/sessions/{session_id}/access-tokens/revoke-all` 撤销该场所有当前有效凭据。两种撤销均可重复调用。随后可显式追加签发新 Token，并通过安全渠道交付给施测端。
