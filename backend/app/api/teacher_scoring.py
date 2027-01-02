@@ -241,10 +241,9 @@ _SAFE_FIELDS = frozenset(
         "relevance_pragmatics_score",
     }
 )
-_SAFE_LABELS = {
-    "level": ("优秀", "良好", "合格", "不合格"),
-    "task_type": ("instruction", "repetition", "qa", "speaking", "dialogue"),
-}
+RESULT_LEVELS = ("优秀", "良好", "合格", "不合格")
+RESULT_TASK_TYPES = ("instruction", "repetition", "qa", "speaking", "dialogue")
+_SAFE_LABELS = {"level": RESULT_LEVELS, "task_type": RESULT_TASK_TYPES}
 _SAFE_ERRORS = frozenset(
     {
         "SUPERSEDED",
@@ -393,9 +392,11 @@ class SessionFilters(BaseModel):
         return filters
 
 
-class SessionListFilters(SessionFilters):
+class SessionQueryFilters(SessionFilters):
     model_config = ConfigDict(extra="ignore")
 
+
+class SessionListFilters(SessionQueryFilters):
     limit: int = Field(default=50, ge=1, le=100)
     offset: int = Field(default=0, ge=0)
 

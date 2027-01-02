@@ -184,6 +184,13 @@ Speaking 正式评价 Worker 独立核验 `speaking-input-v1`，将完整有序�
 
 `ready` 表示已固化。整卷成绩字段为 `automatic_total_score`、`final_total_score`、`final_total_score_percent`、`final_level` 和 `task_type_scores`。未固化的分数、旧版本未保存的指标及不适用题型均返回 `null`；五类题型逐项读取已保存的 `task_type_summaries`。
 
+#### 基础成绩统计
+
+`GET /teacher/sessions/statistics` 使用教师登录 Cookie，复用成绩列表筛选，统计全部匹配场次。响应禁止缓存，列表的分页参数不影响统计。
+
+- `overview` 分别返回档案去重人数、场次数、固化成绩场次数及其去重人数。无档案场次计入场次数和 `unlinked_session_count`。状态和进度分别计数，`PROCESSING` 沿用成绩列表口径，包含等待评价或结算的场次，`WAITING_REVIEW` 表示等待复核。
+- `groups` 仅统计已固化的正式成绩，按实际冻结学段组合、评分插件及版本分组。`assessment_grade_kind` 为 `SINGLE`、`MIXED` 或 `UNKNOWN`。每组返回评级计数，以及最终总分、百分制成绩和五个题型各自的 `mean` 与 `sample_count`。真实零分计入样本，缺失指标及不适用题型排除。没有有效样本时，均值为 `null`，样本数为零。
+
 #### 导出成绩工作簿及播放录音
 
 `POST /teacher/sessions/export.xlsx` 使用教师登录 Cookie 和 `X-CSRF-Token`。JSON 请求二选一：

@@ -3,7 +3,7 @@
 from collections import defaultdict
 from uuid import UUID
 
-from sqlalchemy import and_, exists, select
+from sqlalchemy import and_, exists, select, tuple_
 from sqlalchemy.orm import Session
 
 from app.papers.paper import Paper, PaperEntry
@@ -67,6 +67,21 @@ def session_result_query():
             ReviewedPaperScore.score_id == FinalScoreResult.reviewed_paper_score_id,
         )
     )
+
+
+def session_result_batches(db: Session, filters):
+    query = (
+        session_result_query()
+        .where(*filters)
+        .order_by(AssessmentSession.created_at.desc(), AssessmentSession.session_id.desc())
+        .limit(100)
+    )
+    rows = db.execute(query).all()
+    key = tuple_(AssessmentSession.created_at, AssessmentSession.session_id)
+    while rows:
+        yield rows
+        last = rows[-1].AssessmentSession
+        rows = db.execute(query.where(key < (last.created_at, last.session_id))).all()
 
 
 def paper_has_grade(grade_level: str):

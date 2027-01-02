@@ -57,8 +57,18 @@ class Adapter(FakeAdapter):
 
 @pytest.fixture
 def flow(db, bank, tmp_path, client, monkeypatch):
-    def make(*, required=False, ratio=0, recommendation=False, redo_first=False):
+    def make(
+        *,
+        required=False,
+        ratio=0,
+        recommendation=False,
+        redo_first=False,
+        request_id="create",
+        task_grades=(CONTENT.grade_level, CONTENT.grade_level),
+        plugin_version="1",
+    ):
         plugin = NonlinearPlugin()
+        plugin.implementation_version = plugin_version
         if not required:
             plugin.evaluation_requirements["instruction"] = ()
         contract = EvaluationContract(
@@ -80,10 +90,16 @@ def flow(db, bank, tmp_path, client, monkeypatch):
             write(
                 db,
                 bank,
-                replace(CONTENT, task_type="instruction", guide_text="guide", reference_answer="A"),
+                replace(
+                    CONTENT,
+                    task_type="instruction",
+                    guide_text="guide",
+                    reference_answer="A",
+                    grade_level=grade,
+                ),
                 code=f"{paper}-{i}",
             )
-            for i in range(2)
+            for i, grade in enumerate(task_grades)
         ]
         with Session(db) as s, s.begin():
             for i, task in enumerate(tasks):
@@ -95,7 +111,7 @@ def flow(db, bank, tmp_path, client, monkeypatch):
                 paper_id=paper,
                 expected_version=2,
                 plugin_id="test-only",
-                version="1",
+                version=plugin_version,
                 registry=registry,
             )
             publish(
@@ -114,7 +130,7 @@ def flow(db, bank, tmp_path, client, monkeypatch):
             "/teacher/assessment/sessions",
             headers=AUTH,
             json={
-                **create_body(db, paper),
+                **create_body(db, paper, request_id),
                 "review_policy": {"version": "v1", "default_ratio": ratio},
             },
         )
