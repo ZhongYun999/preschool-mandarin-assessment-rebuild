@@ -10,6 +10,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from test_score_settlement import ScorePlugin
@@ -20,9 +21,17 @@ from app.api.teacher_api import get_audio_store
 from app.api.teacher_review import get_scoring_registry
 from app.main import app
 from app.media.fixed_audio import AudioStore
+from app.participants.models import Participant
 from app.scoring.registry import Registry
 from app.scoring.settlement import settle_session
-from app.sessions.assessment_session import AssessmentSession, Attempt, redo_attempt, start_attempt
+from app.sessions.assessment_session import (
+    TEACHER_MANAGEMENT_SCOPE,
+    AssessmentSession,
+    Attempt,
+    create_session,
+    redo_attempt,
+    start_attempt,
+)
 from app.sessions.close_manifest import close_session
 from app.sessions.credentials import SessionCredential
 from app.sessions.submission import Playback, Submission
@@ -63,12 +72,37 @@ def setup_api(db, client, two_tasks, tmp_path, monkeypatch):
         app.dependency_overrides.pop(get_scoring_registry, None)
 
 
-def create_body(paper_id, request="create"):
+def create_body(db, paper_id, request="create"):
+    participant_id = UUID("58a8e711-f3b9-4871-8876-d5ccafc580a1")
+    with db.begin() as connection:
+        connection.execute(
+            insert(Participant)
+            .values(
+                participant_id=participant_id, participant_code="session-test", name="Test record"
+            )
+            .on_conflict_do_nothing(index_elements=[Participant.participant_id])
+        )
     return {
+        "participant_id": str(participant_id),
         "paper_id": str(paper_id),
         "create_request_id": request,
         "review_policy": {"version": "v1", "default_ratio": 0},
     }
+
+
+def legacy_session_id(db, paper_id, store, registry):
+    with Session(db) as session, session.begin():
+        return str(
+            create_session(
+                session,
+                paper_id=paper_id,
+                scope=TEACHER_MANAGEMENT_SCOPE,
+                create_request_id="legacy",
+                review_policy={"version": "v1", "default_ratio": 0},
+                store=store,
+                registry=registry,
+            ).session_id
+        )
 
 
 def issue(client, sid):
@@ -83,7 +117,7 @@ def access(token):
 
 def test_create_idempotency_policy_and_auth(db, client, setup_api):
     p = setup_api["paper_id"]
-    body = create_body(p)
+    body = create_body(db, p)
     url = "/teacher/assessment/sessions"
     assert client.post(url, json=body).status_code == 401
     assert client.post(url, json=body, headers=setup_api["review_auth"]).status_code == 401
@@ -120,7 +154,7 @@ def test_create_idempotency_policy_and_auth(db, client, setup_api):
         {"version": "v1", "default_ratio": 2},
         {"version": "v1", "default_ratio": 0, "paper_entry_ratios": {str(uuid4()): 1}},
     ):
-        bad = {**create_body(p, str(uuid4())), "review_policy": policy}
+        bad = {**create_body(db, p, str(uuid4())), "review_policy": policy}
         assert client.post(url, json=bad, headers=AUTH).status_code == 422
     with Session(db) as s:
         assert s.scalar(select(func.count()).select_from(AssessmentSession)) == 2
@@ -128,11 +162,11 @@ def test_create_idempotency_policy_and_auth(db, client, setup_api):
 
 def test_token_isolation_additive_reissue_and_no_plaintext(db, client, setup_api):
     p = setup_api["paper_id"]
-    sid = client.post("/teacher/assessment/sessions", json=create_body(p), headers=AUTH).json()[
+    sid = client.post("/teacher/assessment/sessions", json=create_body(db, p), headers=AUTH).json()[
         "session_id"
     ]
     other = client.post(
-        "/teacher/assessment/sessions", json=create_body(p, "other"), headers=AUTH
+        "/teacher/assessment/sessions", json=create_body(db, p, "other"), headers=AUTH
     ).json()["session_id"]
     token = issue(client, sid)
     url = f"/assessment/sessions/{sid}"
@@ -177,7 +211,7 @@ def test_token_isolation_additive_reissue_and_no_plaintext(db, client, setup_api
     assert client.get(url, headers=access(token)).status_code == 200
     assert client.get(url, headers=access(again)).status_code == 200
     assert (
-        client.post("/teacher/assessment/sessions", json=create_body(p), headers=AUTH).json()[
+        client.post("/teacher/assessment/sessions", json=create_body(db, p), headers=AUTH).json()[
             "session_id"
         ]
         == sid
@@ -205,7 +239,7 @@ def test_token_isolation_additive_reissue_and_no_plaintext(db, client, setup_api
 
 def test_current_attempt_redo_close_and_completion(db, client, setup_api):
     sid = client.post(
-        "/teacher/assessment/sessions", json=create_body(setup_api["paper_id"]), headers=AUTH
+        "/teacher/assessment/sessions", json=create_body(db, setup_api["paper_id"]), headers=AUTH
     ).json()["session_id"]
     token = issue(client, sid)
     url = f"/assessment/sessions/{sid}"
@@ -275,7 +309,7 @@ def test_current_attempt_redo_close_and_completion(db, client, setup_api):
 
 def test_failed_playback_state_actions(db, client, setup_api):
     sid = client.post(
-        "/teacher/assessment/sessions", json=create_body(setup_api["paper_id"]), headers=AUTH
+        "/teacher/assessment/sessions", json=create_body(db, setup_api["paper_id"]), headers=AUTH
     ).json()["session_id"]
     token = issue(client, sid)
     url = f"/assessment/sessions/{sid}"
@@ -300,10 +334,8 @@ def test_failed_playback_state_actions(db, client, setup_api):
 
 
 @pytest.mark.db_isolated
-def test_downgrade_rejects_existing_credentials(db, client, setup_api):
-    sid = client.post(
-        "/teacher/assessment/sessions", json=create_body(setup_api["paper_id"]), headers=AUTH
-    ).json()["session_id"]
+def test_downgrade_rejects_existing_credentials(db, client, two_tasks):
+    sid = str(two_tasks[0]["session_id"])
     issue(client, sid)
     config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
     with db.connect() as connection:
@@ -325,20 +357,22 @@ def test_unpublished_unready_and_missing_plugin_leave_no_session(db, client, ban
     try:
         assert (
             client.post(
-                "/teacher/assessment/sessions", json=create_body(draft_id, "draft"), headers=AUTH
+                "/teacher/assessment/sessions",
+                json=create_body(db, draft_id, "draft"),
+                headers=AUTH,
             ).status_code
             == 409
         )
         assert (
             client.post(
-                "/teacher/assessment/sessions", json=create_body(paper, "unready"), headers=AUTH
+                "/teacher/assessment/sessions", json=create_body(db, paper, "unready"), headers=AUTH
             ).status_code
             == 409
         )
         app.dependency_overrides[get_scoring_registry] = lambda: Registry()
         assert (
             client.post(
-                "/teacher/assessment/sessions", json=create_body(paper, "missing"), headers=AUTH
+                "/teacher/assessment/sessions", json=create_body(db, paper, "missing"), headers=AUTH
             ).status_code
             == 503
         )
@@ -351,8 +385,6 @@ def test_unpublished_unready_and_missing_plugin_leave_no_session(db, client, ban
 
 
 def test_historical_policy_idempotent_retry_without_new_registry(db, client, setup_api, tmp_path):
-    from app.sessions.assessment_session import create_session
-
     paper_id = setup_api["paper_id"]
     with Session(db) as s, s.begin():
         sid = create_session(
@@ -389,7 +421,7 @@ def test_token_transaction_failure_and_auth_failure_are_safe(db, client, setup_a
     from sqlalchemy import event
 
     sid = client.post(
-        "/teacher/assessment/sessions", json=create_body(setup_api["paper_id"]), headers=AUTH
+        "/teacher/assessment/sessions", json=create_body(db, setup_api["paper_id"]), headers=AUTH
     ).json()["session_id"]
     endpoint = f"/teacher/assessment/sessions/{sid}/access-token"
     assert client.post(endpoint, headers=setup_api["review_auth"]).status_code == 401
@@ -415,10 +447,8 @@ def test_token_transaction_failure_and_auth_failure_are_safe(db, client, setup_a
 
 
 @pytest.mark.db_isolated
-def test_existing_sessions_survive_credential_migration(db, client, setup_api):
-    sid = client.post(
-        "/teacher/assessment/sessions", json=create_body(setup_api["paper_id"]), headers=AUTH
-    ).json()["session_id"]
+def test_existing_sessions_survive_credential_migration(db, client, two_tasks):
+    sid = str(two_tasks[0]["session_id"])
     config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
     with db.connect() as connection:
         config.attributes["connection"] = connection
@@ -437,7 +467,7 @@ def test_existing_sessions_survive_credential_migration(db, client, setup_api):
 
 def test_guide_retry_recovery_and_prompt_readiness(db, client, setup_api):
     sid = client.post(
-        "/teacher/assessment/sessions", json=create_body(setup_api["paper_id"]), headers=AUTH
+        "/teacher/assessment/sessions", json=create_body(db, setup_api["paper_id"]), headers=AUTH
     ).json()["session_id"]
     token = issue(client, sid)
     url = f"/assessment/sessions/{sid}"
@@ -494,7 +524,7 @@ def test_empty_paper_keeps_legal_close_action(db, client, bank, tmp_path):
     app.dependency_overrides[get_scoring_registry] = lambda: registry
     try:
         sid = client.post(
-            "/teacher/assessment/sessions", json=create_body(paper_id), headers=AUTH
+            "/teacher/assessment/sessions", json=create_body(db, paper_id), headers=AUTH
         ).json()["session_id"]
         token = issue(client, sid)
         state = client.get(f"/assessment/sessions/{sid}", headers=access(token)).json()
@@ -531,7 +561,7 @@ def test_teacher_can_create_session_and_issue_credential(db, client, setup_api):
         )
     headers = {"Cookie": f"{COOKIE_NAME}={token}", "X-CSRF-Token": csrf_token(token)}
     result = client.post(
-        "/teacher/assessment/sessions", headers=headers, json=create_body(setup_api["paper_id"])
+        "/teacher/assessment/sessions", headers=headers, json=create_body(db, setup_api["paper_id"])
     )
     assert result.status_code == 200
     sid = result.json()["session_id"]
@@ -575,9 +605,9 @@ def test_dialogue_has_only_implemented_assessment_actions(db, bank, client, tmp_
     prepare_audio(db, paper, store, Synth())
     monkeypatch.setitem(app.dependency_overrides, get_audio_store, lambda: store)
     monkeypatch.setitem(app.dependency_overrides, get_scoring_registry, lambda: registry)
-    sid = client.post("/teacher/assessment/sessions", json=create_body(paper), headers=AUTH).json()[
-        "session_id"
-    ]
+    sid = client.post(
+        "/teacher/assessment/sessions", json=create_body(db, paper), headers=AUTH
+    ).json()["session_id"]
     headers = access(issue(client, sid))
     root = f"/assessment/sessions/{sid}"
     qa, dialogue = client.get(root, headers=headers).json()["tasks"]

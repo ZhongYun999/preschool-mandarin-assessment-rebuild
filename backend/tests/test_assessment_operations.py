@@ -18,7 +18,7 @@ pytest_plugins = ("test_assessment_http",)
 
 def test_redo_request_identity_stale_and_recovery(db, client, setup_api):
     sid = client.post(
-        "/teacher/assessment/sessions", headers=AUTH, json=create_body(setup_api["paper_id"])
+        "/teacher/assessment/sessions", headers=AUTH, json=create_body(db, setup_api["paper_id"])
     ).json()["session_id"]
     headers = access(issue(client, sid))
     root = f"/assessment/sessions/{sid}"
@@ -71,7 +71,7 @@ def test_redo_request_identity_stale_and_recovery(db, client, setup_api):
 
 def test_http_flow_and_redo(db, client, setup_api):
     sid = client.post(
-        "/teacher/assessment/sessions", headers=AUTH, json=create_body(setup_api["paper_id"])
+        "/teacher/assessment/sessions", headers=AUTH, json=create_body(db, setup_api["paper_id"])
     ).json()["session_id"]
     token = issue(client, sid)
     headers = access(token)
@@ -261,11 +261,11 @@ def test_old_submission_never_restored_after_redo(db, context):
 
 def test_http_close_and_session_isolation(db, client, setup_api):
     paper = setup_api["paper_id"]
-    sid = client.post("/teacher/assessment/sessions", headers=AUTH, json=create_body(paper)).json()[
-        "session_id"
-    ]
+    sid = client.post(
+        "/teacher/assessment/sessions", headers=AUTH, json=create_body(db, paper)
+    ).json()["session_id"]
     other = client.post(
-        "/teacher/assessment/sessions", headers=AUTH, json=create_body(paper, "other")
+        "/teacher/assessment/sessions", headers=AUTH, json=create_body(db, paper, "other")
     ).json()["session_id"]
     headers = access(issue(client, sid))
     other_headers = access(issue(client, other))

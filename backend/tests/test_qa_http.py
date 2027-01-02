@@ -145,7 +145,7 @@ def qa_flow(db, bank, client, tmp_path):
         app.dependency_overrides[get_recording_store] = lambda: store
         app.dependency_overrides[get_scoring_registry] = lambda: registry
         response = client.post(
-            "/teacher/assessment/sessions", headers=AUTH, json=create_body(paper)
+            "/teacher/assessment/sessions", headers=AUTH, json=create_body(db, paper)
         )
         assert response.status_code == 200, response.text
         sid = response.json()["session_id"]
@@ -453,7 +453,7 @@ def test_qa_corrupt_missing_and_other_session(db, client, qa_flow):
     rid = record(client, f, aid).json()["recording_id"]
     saved = upload(client, f, aid, rid).json()
     other = client.post(
-        "/teacher/assessment/sessions", headers=AUTH, json=create_body(f["paper"], "other")
+        "/teacher/assessment/sessions", headers=AUTH, json=create_body(db, f["paper"], "other")
     ).json()["session_id"]
     other_h = access(issue(client, other))
     assert client.get(saved["content_url"], headers=other_h).status_code == 401

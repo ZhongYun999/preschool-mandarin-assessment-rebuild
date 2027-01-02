@@ -40,7 +40,7 @@
 
 | 层次 | 主要内容 | 权限与职责边界 |
 |---|---|---|
-| **业务核心 Domain** | TaskType、Task、TaskBank、PaperStandard、Paper、Session、SessionTask、Attempt、Submission、原始评价证据、单题转换、复核、ScoringAlgorithm、ScoreResult | 定义业务事实、参数归属、合法状态转换、有效成绩与最终结算 |
+| **业务核心 Domain** | TaskType、Task、TaskBank、PaperStandard、Paper、Participant、Session、SessionTask、Attempt、Submission、原始评价证据、单题转换、复核、ScoringAlgorithm、ScoreResult | 定义业务事实、参数归属、合法状态转换、有效成绩与最终结算 |
 | **公共能力 Infrastructure** | 持久化实现、文件/音频存储、ASR、ISE、LLM、TTS、提示词模板基础设施、后台工作任务、日志和外部服务适配 | 提供可调用能力；不自行决定题型是否结束、哪次作答有效、会话是否结算 |
 | **应用与展示 Application** | HTTP/API、教师网页、小程序、管理操作、结果查询、统计分析和导出 | 接受操作、调用业务用例、展示返回状态/已固化结果；不重复实现业务裁决 |
 
@@ -57,7 +57,7 @@ flowchart TD
     T --> PE[PaperEntry 冻结题目内容]
     P --> PE
     P --> S[Session 本轮测评]
-    C[Child 儿童] --> S
+    C[Participant 受测者档案] --> S
     S --> ST[SessionTask 轻量关联]
     PE --> ST
     ST --> A[Attempt 独立作答实例]
@@ -107,7 +107,8 @@ flowchart TD
 
 | 概念 | 责任 | 不承担 |
 |---|---|---|
-| **Session** | 绑定一名儿童与一份已发布试卷，组织本轮任务及开始、请求结算、等待处理/复核、正式完成的整轮生命周期 | 直接判断 Speaking 时长、Dialogue 轮次或调用题型内部模型逻辑 |
+| **Participant** | 维护儿童管理档案。同一档案可关联多个 Session | 决定试卷学段匹配、评分或凭据权限 |
+| **Session** | 绑定一名受测者与一份已发布试卷，组织本轮任务及开始、请求结算、等待处理/复核、正式完成的整轮生命周期 | 直接判断 Speaking 时长、Dialogue 轮次或调用题型内部模型逻辑 |
 | **SessionTask** | 提供某次 Session 内一道 PaperEntry 的稳定身份和归属 | 复制整份题目 JSON；保存录音、轮次、分数和独立重复的 `completed` 权威状态 |
 | **Attempt** | 代表对一个 SessionTask 的一次作答过程，拥有独立实例数据与题型专属状态 | 计算整卷分数；读写其他题型的内部状态 |
 | **题型 Handler** | 定义/执行本题型的事件、状态转换及裁决，结合已保存事实与当前有效运行参数推进 Attempt | 长期共享不同儿童的可变 Attempt 状态；擅自更新其他题型 Attempt |

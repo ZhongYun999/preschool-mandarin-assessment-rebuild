@@ -32,12 +32,12 @@ def issue_full(client, sid):
 
 def test_listing_revocation_recovery_and_access_boundaries(db, client, setup_api):
     sid = client.post(
-        "/teacher/assessment/sessions", headers=AUTH, json=create_body(setup_api["paper_id"])
+        "/teacher/assessment/sessions", headers=AUTH, json=create_body(db, setup_api["paper_id"])
     ).json()["session_id"]
     other = client.post(
         "/teacher/assessment/sessions",
         headers=AUTH,
-        json=create_body(setup_api["paper_id"], "other"),
+        json=create_body(db, setup_api["paper_id"], "other"),
     ).json()["session_id"]
     first, second, outsider = (
         issue_full(client, sid),
@@ -125,10 +125,8 @@ def test_listing_revocation_recovery_and_access_boundaries(db, client, setup_api
 
 
 @pytest.mark.db_isolated
-def test_migration_existing_credentials_and_guard(db, client, setup_api):
-    sid = client.post(
-        "/teacher/assessment/sessions", headers=AUTH, json=create_body(setup_api["paper_id"])
-    ).json()["session_id"]
+def test_migration_existing_credentials_and_guard(db, client, two_tasks):
+    sid = str(two_tasks[0]["session_id"])
     credential = issue_full(client, sid)
     config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
     with db.connect() as connection:
@@ -173,7 +171,9 @@ def test_revoke_and_writes_serialized(
     one, two = two_tasks
     if operation == "attempt":
         response = client.post(
-            "/teacher/assessment/sessions", headers=AUTH, json=create_body(setup_api["paper_id"])
+            "/teacher/assessment/sessions",
+            headers=AUTH,
+            json=create_body(db, setup_api["paper_id"]),
         )
         assert response.status_code == 200
         sid = UUID(response.json()["session_id"])

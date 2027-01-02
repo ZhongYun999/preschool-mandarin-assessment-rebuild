@@ -113,7 +113,10 @@ def flow(db, bank, tmp_path, client, monkeypatch):
         response = client.post(
             "/teacher/assessment/sessions",
             headers=AUTH,
-            json={**create_body(paper), "review_policy": {"version": "v1", "default_ratio": ratio}},
+            json={
+                **create_body(db, paper),
+                "review_policy": {"version": "v1", "default_ratio": ratio},
+            },
         )
         assert response.status_code == 200, response.text
         sid = response.json()["session_id"]
@@ -256,6 +259,19 @@ def test_full_no_review(db, client, flow, required):
     assert client.get(f["root"], headers=f["headers"]).json()["status"] == "COMPLETED"
     formal = client.get(f"/teacher/sessions/{f['sid']}/result", headers=AUTH).json()
     assert formal["ready"] and formal["paper_score"]["result"]["value"]["total"] == 1
+    scoring_url = f"/teacher/sessions/{f['sid']}/scoring"
+    participant_id = client.get(scoring_url, headers=AUTH).json()["participant"]["participant_id"]
+    changed = client.patch(
+        f"/teacher/participants/{participant_id}",
+        headers=AUTH,
+        json={"name": "Updated test record", "grade_level": "different-grade"},
+    )
+    assert changed.status_code == 200
+    assert (
+        client.get(scoring_url, headers=AUTH).json()["participant"]["name"]
+        == changed.json()["name"]
+    )
+    assert client.get(f"/teacher/sessions/{f['sid']}/result", headers=AUTH).json() == formal
     calls = list(f["plugin"].calls)
     evaluate(db, f)
     assert not run_settlement_once(db, registry=f["registry"])["completed"]

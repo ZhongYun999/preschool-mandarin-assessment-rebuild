@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import event, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
-from test_assessment_http import access, create_body, issue
+from test_assessment_http import access, create_body, issue, legacy_session_id
 from test_fixed_audio import Synth
 from test_paper import draft
 from test_publication import TEST_AUDIO_CONFIG, TestPlugin
@@ -120,7 +120,7 @@ def test_audio_errors_preserve_recording_and_allow_retry(
 
 @pytest.fixture
 def flow(db, bank, client, tmp_path):
-    def create(guide):
+    def create(guide, *, legacy=False):
         plugin = TestPlugin()
         plugin.evaluation_requirements["speaking"] = ()
         registry = Registry([plugin])
@@ -148,9 +148,12 @@ def flow(db, bank, client, tmp_path):
         app.dependency_overrides[get_audio_store] = lambda: fixed
         app.dependency_overrides[get_recording_store] = lambda: store
         app.dependency_overrides[get_scoring_registry] = lambda: registry
-        sid = client.post(
-            "/teacher/assessment/sessions", headers=AUTH, json=create_body(paper)
-        ).json()["session_id"]
+        if legacy:
+            sid = legacy_session_id(db, paper, fixed, registry)
+        else:
+            sid = client.post(
+                "/teacher/assessment/sessions", headers=AUTH, json=create_body(db, paper)
+            ).json()["session_id"]
         h = access(issue(client, sid))
         root = f"/assessment/sessions/{sid}"
         task_id = client.get(root, headers=h).json()["tasks"][0]["session_task_id"]

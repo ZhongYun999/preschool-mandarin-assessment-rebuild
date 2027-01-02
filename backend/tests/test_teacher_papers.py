@@ -396,7 +396,7 @@ def test_publish_preflight_rollback_concurrency_and_session(api, db, bank, monke
         }
         assert all(row.config == AUDIO_CONFIG and row.status == "PENDING" for row in rows)
 
-    create_session = create_body(paper["paper_id"], "paper-api-session")
+    create_session = create_body(db, paper["paper_id"], "paper-api-session")
     request(client, "POST", SESSIONS, 409, json=create_session)
     request(client, "POST", f"{url}/audio/prepare", 202)
     assert not request(client, "GET", f"{url}/audio")["ready"]
