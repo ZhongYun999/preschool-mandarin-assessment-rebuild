@@ -40,7 +40,13 @@ class AssessmentSession(Base):
         UniqueConstraint("scope", "create_request_id", name="uq_session_create_request"),
         UniqueConstraint("session_id", "paper_id", name="uq_session_paper"),
         CheckConstraint(
-            "status IN ('IN_PROGRESS', 'INPUT_CLOSED', 'COMPLETED')", name="ck_session_status"
+            "status IN ('IN_PROGRESS', 'INPUT_CLOSED', 'COMPLETED', 'TERMINATED')",
+            name="ck_session_status",
+        ),
+        CheckConstraint(
+            "(invalidated_at IS NULL AND invalidated_by IS NULL AND invalid_reason IS NULL "
+            "AND status <> 'TERMINATED') OR (invalidated_at IS NOT NULL AND invalidated_by IS NOT NULL)",
+            name="ck_session_invalidation",
         ),
         CheckConstraint(
             "jsonb_typeof(review_policy) = 'object' AND review_policy <> '{}'::jsonb",
@@ -56,6 +62,11 @@ class AssessmentSession(Base):
     create_request_id: Mapped[str] = mapped_column(Text, nullable=False)
     review_policy: Mapped[dict] = mapped_column(JSONB, nullable=False)
     status: Mapped[str] = mapped_column(Text, nullable=False, server_default="IN_PROGRESS")
+    invalidated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    invalidated_by: Mapped[UUID | None] = mapped_column(
+        ForeignKey("auth_users.user_id", name="fk_session_invalidated_by")
+    )
+    invalid_reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

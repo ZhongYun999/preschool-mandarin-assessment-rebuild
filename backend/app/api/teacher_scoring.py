@@ -346,7 +346,7 @@ FilterText = Annotated[str, Field(pattern=r"^[^\x00]*$")]
 class SessionFilters(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    status: Literal["IN_PROGRESS", "INPUT_CLOSED", "COMPLETED"] | None = None
+    status: Literal["IN_PROGRESS", "INPUT_CLOSED", "COMPLETED", "TERMINATED"] | None = None
     participant_id: UUID | None = None
     participant_code: FilterText | None = None
     name: FilterText | None = None
@@ -447,6 +447,8 @@ def session_summary(row, grades: list[str]) -> SessionSummary:
         created_at=owner.created_at,
         progress="COMPLETED"
         if ready
+        else "TERMINATED"
+        if owner.status == "TERMINATED"
         else "WAITING_REVIEW"
         if row.waiting_review
         else "PROCESSING"
@@ -756,6 +758,8 @@ def _snapshot(db, sid):
     progress = (
         "COMPLETED"
         if final and owner.status == "COMPLETED"
+        else "TERMINATED"
+        if owner.status == "TERMINATED"
         else "IN_PROGRESS"
         if not manifest
         else "WAITING_REVIEW"

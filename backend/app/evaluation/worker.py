@@ -45,12 +45,12 @@ LOG = logging.getLogger(__name__)
 
 
 def in_session_scope(query, submission_id, scope):
-    return (
+    query = (
         query.join(Submission, Submission.submission_id == submission_id)
         .join(SessionTask, SessionTask.session_task_id == Submission.session_task_id)
         .join(AssessmentSession, AssessmentSession.session_id == SessionTask.session_id)
-        .where(AssessmentSession.scope == scope)
     )
+    return query.where(AssessmentSession.scope == scope) if scope is not None else query
 
 
 def job_contract():
@@ -152,15 +152,16 @@ def schedule(
         .join(Submission, Submission.submission_id == EvaluationIntent.submission_id)
         .join(SessionTask, SessionTask.session_task_id == Submission.session_task_id)
         .join(EvaluationPlan, EvaluationPlan.paper_entry_id == EvaluationIntent.paper_entry_id)
-        .where(EvaluationIntent.scheduled_at.is_(None))
+        .join(AssessmentSession, AssessmentSession.session_id == SessionTask.session_id)
+        .where(
+            EvaluationIntent.scheduled_at.is_(None),
+            AssessmentSession.status != "TERMINATED",
+        )
         .order_by(EvaluationIntent.intent_id)
+        .with_for_update(of=(AssessmentSession, EvaluationIntent), skip_locked=True)
     )
     if scope is not None:
-        query = (
-            query.join(AssessmentSession, AssessmentSession.session_id == SessionTask.session_id)
-            .where(AssessmentSession.scope == scope)
-            .with_for_update(of=EvaluationIntent, skip_locked=True)
-        )
+        query = query.where(AssessmentSession.scope == scope)
     count = 0
     for intent, submission, task, plan in _intent_candidates(
         session, query, limit, scan_past_invalid=skip_invalid
@@ -693,6 +694,17 @@ def recover_expired(session: Session, *, limit: int | None = None, scope: str | 
 
 
 def authorize_retry(session: Session, job_id: UUID, *, accept_unknown: bool = False) -> None:
+    owner_status = session.scalar(
+        in_session_scope(
+            select(AssessmentSession.status).select_from(EvaluationJob),
+            EvaluationJob.submission_id,
+            None,
+        )
+        .where(EvaluationJob.job_id == job_id)
+        .with_for_update(of=AssessmentSession)
+    )
+    if owner_status is None or owner_status == "TERMINATED":
+        raise ValueError("Job cannot be retried")
     job = session.scalar(
         select(EvaluationJob)
         .where(EvaluationJob.job_id == job_id)
@@ -737,10 +749,11 @@ def run_once(
         )
         if exclude_sources:
             query = query.where(job_contract().not_in(exclude_sources))
+        query = in_session_scope(query, EvaluationJob.submission_id, scope).where(
+            AssessmentSession.status != "TERMINATED"
+        )
         if scope is not None:
-            query = in_session_scope(query, EvaluationJob.submission_id, scope).with_for_update(
-                of=AssessmentSession, skip_locked=True
-            )
+            query = query.with_for_update(of=AssessmentSession, skip_locked=True)
         ids = s.scalars(query).all()
     claimed = finished = 0
     for job_id in ids:

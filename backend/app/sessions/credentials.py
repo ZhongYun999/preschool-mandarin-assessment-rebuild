@@ -11,8 +11,9 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     func,
+    update,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.database import Base
 
@@ -32,3 +33,14 @@ class SessionCredential(Base):
     issued_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+def revoke_all(db: Session, session_id: UUID, *, revoked_at: datetime | None = None) -> int:
+    """Revoke active credentials after the caller locks the owning Session."""
+    ids = db.scalars(
+        update(SessionCredential)
+        .where(SessionCredential.session_id == session_id, SessionCredential.revoked_at.is_(None))
+        .values(revoked_at=revoked_at if revoked_at is not None else func.clock_timestamp())
+        .returning(SessionCredential.credential_id)
+    ).all()
+    return len(ids)

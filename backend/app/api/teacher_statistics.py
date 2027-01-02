@@ -125,9 +125,9 @@ def session_statistics(
     response.headers["Cache-Control"] = "no-store"
 
     participants, finalized_participants = set(), set()
-    statuses = Counter(dict.fromkeys(("IN_PROGRESS", "INPUT_CLOSED", "COMPLETED"), 0))
+    statuses = Counter(dict.fromkeys(("IN_PROGRESS", "INPUT_CLOSED", "COMPLETED", "TERMINATED"), 0))
     progress = Counter(
-        dict.fromkeys(("IN_PROGRESS", "PROCESSING", "WAITING_REVIEW", "COMPLETED"), 0)
+        dict.fromkeys(("IN_PROGRESS", "PROCESSING", "WAITING_REVIEW", "COMPLETED", "TERMINATED"), 0)
     )
     groups: dict[tuple[tuple[str, ...], str | None, str | None], _Group] = {}
     unlinked = finalized_count = 0

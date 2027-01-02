@@ -57,7 +57,11 @@ def _next_specialized_job(engine, contract):
     job = EvaluationJob
     query = (
         worker.in_session_scope(select(job), job.submission_id, TEACHER_MANAGEMENT_SCOPE)
-        .where(job.status == "WAITING", worker.job_contract() == contract)
+        .where(
+            job.status == "WAITING",
+            AssessmentSession.status != "TERMINATED",
+            worker.job_contract() == contract,
+        )
         .order_by(job.last_checked_at, job.job_id)
         .limit(1)
         .with_for_update(of=(AssessmentSession, job), skip_locked=True)

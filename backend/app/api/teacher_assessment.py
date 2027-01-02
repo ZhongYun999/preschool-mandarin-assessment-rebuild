@@ -8,12 +8,12 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.api.teacher_api import get_audio_store, get_db
-from app.api.teacher_auth import require_admin, require_teacher
+from app.api.teacher_auth import Identity, require_admin, require_teacher
 from app.api.teacher_review import get_scoring_registry
 from app.media.fixed_audio import AudioStore
 from app.papers.paper import Paper, PaperEntry
@@ -24,10 +24,12 @@ from app.sessions.assessment_session import (
     AssessmentSession,
     create_session,
 )
-from app.sessions.credentials import SessionCredential
+from app.sessions.credentials import SessionCredential, revoke_all
 from app.task_types.speaking import SpeakingPolicy
 
 router = APIRouter(prefix="/teacher/assessment", dependencies=[Depends(require_teacher)])
+session_router = APIRouter(prefix="/teacher/sessions")
+teacher_dependency = Depends(require_teacher)
 db_dependency = Depends(get_db)
 audio_dependency = Depends(get_audio_store)
 registry_dependency = Depends(get_scoring_registry)
@@ -210,6 +212,8 @@ def issue_access_token(
         )
         if owner is None:
             raise HTTPException(status_code=404, detail="Session not found")
+        if owner.status == "TERMINATED":
+            raise HTTPException(status_code=409, detail="Session is terminated")
         token = "as1_" + secrets.token_urlsafe(32)
         credential = SessionCredential(
             credential_id=uuid4(),
@@ -297,13 +301,56 @@ def revoke_all_access_tokens(session_id: UUID, response: Response, db: Session =
     with db.begin():
         db.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
         _lock_owner(db, session_id)
-        ids = db.scalars(
-            update(SessionCredential)
-            .where(
-                SessionCredential.session_id == session_id, SessionCredential.revoked_at.is_(None)
-            )
-            .values(revoked_at=func.clock_timestamp())
-            .returning(SessionCredential.credential_id)
-        ).all()
+        count = revoke_all(db, session_id)
     response.headers["Cache-Control"] = "no-store"
-    return {"revoked_count": len(ids)}
+    return {"revoked_count": count}
+
+
+class TerminateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str | None = Field(default=None, pattern=r"^[^\x00]*$")
+
+
+class TerminatedSession(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    session_id: UUID
+    status: str
+    invalidated_at: datetime
+    invalidated_by: UUID
+    invalid_reason: str | None
+
+
+@session_router.post("/{session_id}/terminate", response_model=TerminatedSession)
+def terminate_assessment(
+    session_id: UUID,
+    response: Response,
+    body: TerminateRequest | None = None,
+    actor: Identity = teacher_dependency,
+    db: Session = db_dependency,
+):
+    with db.begin():
+        db.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+        owner = db.scalar(
+            select(AssessmentSession)
+            .where(
+                AssessmentSession.session_id == session_id,
+                AssessmentSession.scope == TEACHER_MANAGEMENT_SCOPE,
+            )
+            .with_for_update()
+        )
+        if owner is None:
+            raise HTTPException(404, "Session not found")
+        if owner.status == "IN_PROGRESS":
+            now = db.scalar(select(func.clock_timestamp()))
+            owner.status = "TERMINATED"
+            owner.invalidated_at = now
+            owner.invalidated_by = actor.user_id
+            owner.invalid_reason = body.reason if body is not None else None
+            revoke_all(db, session_id, revoked_at=now)
+        elif owner.status != "TERMINATED":
+            raise HTTPException(409, "Session cannot be terminated")
+        result = TerminatedSession.model_validate(owner)
+    response.headers["Cache-Control"] = "no-store"
+    return result

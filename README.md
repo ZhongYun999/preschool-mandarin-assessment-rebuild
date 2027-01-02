@@ -224,6 +224,12 @@ Speaking 正式评价 Worker 独立核验 `speaking-input-v1`，将完整有序�
 - `POST /teacher/participants/import.xlsx` 使用 multipart 的 `file` 字段并附带 `X-CSRF-Token`。儿童编号须实际保存为文本，例如 `00017`。已保存为数值的编号须在原文件中修正。成功返回 201 和 `{"created_count":2}`，全空数据行忽略。校验失败返回 422，`detail.issues` 包含 Excel 行号 `row`、字段 `field`、错误码 `code` 和原因 `message`，文件级错误的行号为 `null`。文件内重号、已有编号或并发冲突都会使整批回滚。
 - `GET /teacher/participants/export.xlsx` 下载全部档案，或按档案列表的五个条件筛选，忽略 `limit` 和 `offset`。文本按字面值写入，空字段留空。无法完整写入 Excel 单元格的档案会返回带位置的 422，避免截断。
 
+#### 主动终止测评
+
+教师或管理员可在正式场次使用 `POST /teacher/sessions/{session_id}/terminate`，携带教师 Cookie 和 `X-CSRF-Token`，可选请求体为 `{"reason":"现场备注"}`。仅 `IN_PROGRESS` 可转为 `TERMINATED`。终止与有效儿童凭据撤销在同一事务内完成，响应包含首次终止的 `invalidated_at`、`invalidated_by` 和 `invalid_reason`。重传返回原记录，`INPUT_CLOSED` 或 `COMPLETED` 返回 409。
+
+终止场次保留作答及已有证据，正式结果保持空值。终止前的创建请求仍返回同一场次。需要重新测评时使用新创建请求。后台跳过终止场次待派发任务，已进入外部派发边界的任务仍按原证据和租约合同处理。
+
 #### 施测访问凭据
 
 管理方调用 `POST /teacher/assessment/sessions/{session_id}/access-token` 明确签发高熵 Session Bearer Token。明文只在这次响应中返回，数据库仅保存摘要，响应禁止缓存；通过受控渠道将 Token 交给施测端，不将其写入 URL、日志或仓库。每次调用都是**追加签发**：之前的 Token 继续有效，不隐式轮换或限制设备数量。若响应丢失或 Token 遗失，管理方再次签发新的 Token；数据库无法恢复旧明文。签发响应包含 `credential_id`，用于管理该凭据。

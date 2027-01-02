@@ -41,7 +41,7 @@ def test_empty_statistics_and_teacher_permissions(db, client):
         "overview": {
             "participant_count": 0,
             "session_count": 0,
-            "status_counts": {"IN_PROGRESS": 0, "INPUT_CLOSED": 0, "COMPLETED": 0},
+            "status_counts": {"IN_PROGRESS": 0, "INPUT_CLOSED": 0, "COMPLETED": 0, "TERMINATED": 0},
             "finalized_session_count": 0,
             "finalized_participant_count": 0,
             "progress_counts": {
@@ -49,6 +49,7 @@ def test_empty_statistics_and_teacher_permissions(db, client):
                 "PROCESSING": 0,
                 "WAITING_REVIEW": 0,
                 "COMPLETED": 0,
+                "TERMINATED": 0,
             },
             "unlinked_session_count": 0,
         },
@@ -172,10 +173,16 @@ def test_aggregate_sessions_and_people_separately(
     assert result["overview"] == {
         "participant_count": 1,
         "session_count": 9,
-        "status_counts": {"IN_PROGRESS": 1, "INPUT_CLOSED": 2, "COMPLETED": 6},
+        "status_counts": {"IN_PROGRESS": 1, "INPUT_CLOSED": 2, "COMPLETED": 6, "TERMINATED": 0},
         "finalized_session_count": 6,
         "finalized_participant_count": 1,
-        "progress_counts": {"IN_PROGRESS": 1, "PROCESSING": 1, "WAITING_REVIEW": 1, "COMPLETED": 6},
+        "progress_counts": {
+            "IN_PROGRESS": 1,
+            "PROCESSING": 1,
+            "WAITING_REVIEW": 1,
+            "COMPLETED": 6,
+            "TERMINATED": 0,
+        },
         "unlinked_session_count": 2,
     }
     groups = {
