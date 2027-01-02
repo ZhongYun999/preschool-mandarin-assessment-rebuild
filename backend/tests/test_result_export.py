@@ -1,5 +1,6 @@
 """Teacher result exports and item playback using synthetic fixtures."""
 
+import os
 import wave
 from hashlib import sha256
 from io import BytesIO
@@ -8,13 +9,14 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+import pytest
 from openpyxl import load_workbook
 from sqlalchemy import event
 from sqlalchemy.orm import Session
 from test_assessment_http import access, create_body, issue
 from test_teacher_api import AUTH
 
-from app.media.audio_inspection import AudioTools
+from app.media.audio_inspection import AudioError, AudioTools
 from app.media.fixed_audio import AudioStore
 from app.media.recording_merge import merge_recordings
 from app.media.recording_store import RecordingStore
@@ -270,3 +272,45 @@ def test_merge_decodes_mixed_formats_and_preserves_order(tmp_path):
         assert min(unpack("<200h", merged.readframes(100))) > 500
         merged.setpos(7000)
         assert max(unpack("<200h", merged.readframes(100))) < -2000
+
+
+@pytest.mark.parametrize(
+    ("parts", "budget", "expected_limits"),
+    [
+        (1, 8192, [8192]),
+        (3, 27392, [27392, 8192]),
+        (1, 19200, [19200]),
+    ],
+    ids=["single-part-over-limit", "cumulative-over-limit", "exact-limit"],
+)
+def test_merge_rejects_decode_capacity_limit(tmp_path, parts, budget, expected_limits):
+    source = tmp_path / "source.wav"
+    _recording(source, 48000, 2, 1000)
+    digest = sha256(source.read_bytes()).hexdigest()
+    store = RecordingStore(tmp_path / "recordings")
+    ref = store.commit(source, digest)
+    decoded = []
+
+    class ObservedTools(AudioTools):
+        def run(self, command, *, source, output):
+            result = super().run(command, source=source, output=output)
+            decoded.append(
+                (int(command[command.index("-fs") + 1]), os.fstat(output.fileno()).st_size)
+            )
+            return result
+
+    with (
+        patch(
+            "app.media.recording_merge.AudioTools",
+            return_value=ObservedTools(max_decoded_bytes=budget),
+        ),
+        pytest.raises(AudioError, match="AUDIO_RESOURCE_LIMIT") as error,
+    ):
+        merge_recordings(store, [(ref, digest)] * parts)
+    assert error.value.code == "AUDIO_RESOURCE_LIMIT"
+    assert [limit for limit, _ in decoded] == expected_limits
+    _, last_size = decoded[-1]
+    if budget == 19200:
+        assert last_size == budget
+    else:
+        assert 8192 <= last_size < 19200

@@ -18,6 +18,9 @@ def merge_recordings(store: RecordingStore, sources: Iterable[tuple[str, str]]) 
         with wave.open(str(output), "wb") as merged:
             merged.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
             for ref, digest in sources:
+                remaining = tools.max_decoded_bytes - total
+                if remaining <= 0:
+                    raise AudioError("AUDIO_RESOURCE_LIMIT")
                 verified_copy(store, ref, digest, source, tools.max_input_bytes)
                 with decoded.open("wb") as pcm:
                     result = tools.run(
@@ -40,17 +43,20 @@ def merge_recordings(store: RecordingStore, sources: Iterable[tuple[str, str]]) 
                             "pcm_s16le",
                             "-f",
                             "s16le",
+                            "-fs",
+                            str(remaining),
                             "pipe:1",
                         ],
                         source=source,
                         output=pcm,
                     )
                 size = decoded.stat().st_size
+                # FFmpeg may exit successfully after stopping at the output limit.
+                if size >= remaining:
+                    raise AudioError("AUDIO_RESOURCE_LIMIT")
                 if result.returncode or not size or size % 4:
                     raise AudioError("AUDIO_TOOL_FAILED")
                 total += size
-                if total > tools.max_decoded_bytes:
-                    raise AudioError("AUDIO_RESOURCE_LIMIT")
                 with decoded.open("rb") as pcm:
                     while chunk := pcm.read(1024 * 1024):
                         merged.writeframesraw(chunk)

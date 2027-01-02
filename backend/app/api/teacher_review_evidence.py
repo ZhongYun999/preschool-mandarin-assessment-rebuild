@@ -599,6 +599,8 @@ def complete_review_recording(
     except AudioError as exc:
         if exc.code in ("AUDIO_MISSING", "AUDIO_DIGEST_MISMATCH"):
             raise HTTPException(404, "Recording unavailable") from None
+        if exc.code == "AUDIO_RESOURCE_LIMIT":
+            raise HTTPException(503, detail={"code": exc.code}) from None
         raise HTTPException(503, "Recording conversion unavailable") from None
     except OSError:
         raise HTTPException(404, "Recording unavailable") from None
