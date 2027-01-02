@@ -95,11 +95,8 @@ def frozen_paper_grades(db: Session, paper_ids: set[UUID]) -> dict[UUID, list[st
     return {paper_id: sorted(values) for paper_id, values in grades.items()}
 
 
-def formal_task_rows(
-    db: Session, automatic: AutomaticPaperScore, reviewed: ReviewedPaperScore | None
-):
-    """Join the adopted task score IDs and load only their referenced decisions."""
-    references = (
+def formal_task_references(automatic: AutomaticPaperScore, reviewed: ReviewedPaperScore | None):
+    return (
         {
             UUID(ref["task_score_id"]): UUID(ref["review_decision_id"])
             if ref["review_decision_id"]
@@ -109,6 +106,16 @@ def formal_task_rows(
         if reviewed is not None
         else {UUID(score_id): None for score_id in automatic.task_score_ids}
     )
+
+
+def formal_task_rows(
+    db: Session, automatic: AutomaticPaperScore, reviewed: ReviewedPaperScore | None
+):
+    return referenced_task_rows(db, formal_task_references(automatic, reviewed))
+
+
+def referenced_task_rows(db: Session, references: dict[UUID, UUID | None]):
+    """Join the adopted task score IDs and load only their referenced decisions."""
     if not references:
         return
     decision_ids = {decision_id for decision_id in references.values() if decision_id is not None}

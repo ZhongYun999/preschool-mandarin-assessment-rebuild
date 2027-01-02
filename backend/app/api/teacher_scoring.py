@@ -341,61 +341,75 @@ def owner_or_404(db, sid):
     return owner
 
 
-FilterText = Annotated[str, Query(pattern=r"^[^\x00]*$")]
+FilterText = Annotated[str, Field(pattern=r"^[^\x00]*$")]
+
+
+class SessionFilters(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["IN_PROGRESS", "INPUT_CLOSED", "COMPLETED"] | None = None
+    participant_id: UUID | None = None
+    participant_code: FilterText | None = None
+    name: FilterText | None = None
+    kindergarten: FilterText | None = None
+    class_name: FilterText | None = None
+    grade_level: FilterText | None = None
+    assessment_grade_level: FilterText | None = None
+    paper_id: UUID | None = None
+    created_from: AwareDatetime | None = None
+    created_to: AwareDatetime | None = None
+
+    def conditions(self) -> list[ColumnElement[bool]]:
+        if (
+            self.created_from is not None
+            and self.created_to is not None
+            and self.created_from > self.created_to
+        ):
+            raise HTTPException(422, "Invalid session creation time range")
+        filters = [
+            column == value
+            for column, value in (
+                (
+                    Participant.participant_code,
+                    self.participant_code.strip() if self.participant_code is not None else None,
+                ),
+                (Participant.kindergarten, self.kindergarten),
+                (Participant.class_name, self.class_name),
+                (Participant.grade_level, self.grade_level),
+                (AssessmentSession.paper_id, self.paper_id),
+                (AssessmentSession.participant_id, self.participant_id),
+                (AssessmentSession.status, self.status),
+            )
+            if value is not None
+        ]
+        if self.name is not None:
+            filters.append(Participant.name.contains(self.name, autoescape=True))
+        if self.assessment_grade_level is not None:
+            filters.append(paper_has_grade(self.assessment_grade_level))
+        if self.created_from is not None:
+            filters.append(AssessmentSession.created_at >= self.created_from)
+        if self.created_to is not None:
+            filters.append(AssessmentSession.created_at < self.created_to)
+        return filters
+
+
+class SessionListFilters(SessionFilters):
+    model_config = ConfigDict(extra="ignore")
+
+    limit: int = Field(default=50, ge=1, le=100)
+    offset: int = Field(default=0, ge=0)
 
 
 @router.get("/sessions", response_model=SessionPage)
 def sessions(
     response: Response,
+    filters: Annotated[SessionListFilters, Query()],
     db: Session = db_dependency,
-    status: Literal["IN_PROGRESS", "INPUT_CLOSED", "COMPLETED"] | None = None,
-    participant_id: UUID | None = None,
-    participant_code: FilterText | None = None,
-    name: FilterText | None = None,
-    kindergarten: FilterText | None = None,
-    class_name: FilterText | None = None,
-    grade_level: FilterText | None = None,
-    assessment_grade_level: FilterText | None = None,
-    paper_id: UUID | None = None,
-    created_from: AwareDatetime | None = None,
-    created_to: AwareDatetime | None = None,
-    limit: int = Query(50, ge=1, le=100),
-    offset: int = Query(0, ge=0),
 ):
-    if created_from is not None and created_to is not None and created_from > created_to:
-        raise HTTPException(422, "Invalid session creation time range")
-    filters = [
-        column == value
-        for column, value in (
-            (
-                Participant.participant_code,
-                participant_code.strip() if participant_code is not None else None,
-            ),
-            (Participant.kindergarten, kindergarten),
-            (Participant.class_name, class_name),
-            (Participant.grade_level, grade_level),
-            (AssessmentSession.paper_id, paper_id),
-        )
-        if value is not None
-    ]
-    if name is not None:
-        filters.append(Participant.name.contains(name, autoescape=True))
-    if assessment_grade_level is not None:
-        filters.append(paper_has_grade(assessment_grade_level))
-    if created_from is not None:
-        filters.append(AssessmentSession.created_at >= created_from)
-    if created_to is not None:
-        filters.append(AssessmentSession.created_at < created_to)
+    conditions = filters.conditions()
     readonly_snapshot(db)
     response.headers["Cache-Control"] = "no-store"
-    return session_page(
-        db,
-        participant_id=participant_id,
-        status=status,
-        limit=limit,
-        offset=offset,
-        filters=filters,
-    )
+    return session_page(db, filters=conditions, limit=filters.limit, offset=filters.offset)
 
 
 def _number(value):
@@ -406,7 +420,7 @@ def _paper_total(result: dict) -> int | float | None:
     return _number(result.get("total_score", result.get("total")))
 
 
-def _session_summary(row, grades: list[str]) -> SessionSummary:
+def session_summary(row, grades: list[str]) -> SessionSummary:
     owner, paper = row.AssessmentSession, row.Paper
     ready = row.FinalScoreResult is not None
     automatic = row.AutomaticPaperScore
@@ -455,15 +469,12 @@ def _session_summary(row, grades: list[str]) -> SessionSummary:
 def session_page(
     db: Session,
     *,
-    participant_id: UUID | None,
-    status: str | None,
+    participant_id: UUID | None = None,
     limit: int,
     offset: int,
     filters: tuple[ColumnElement[bool], ...] | list[ColumnElement[bool]] = (),
 ) -> SessionPage:
     conditions = list(filters)
-    if status is not None:
-        conditions.append(AssessmentSession.status == status)
     if participant_id is not None:
         conditions.append(AssessmentSession.participant_id == participant_id)
     count = (
@@ -481,7 +492,7 @@ def session_page(
     ).all()
     grades = frozen_paper_grades(db, {row.Paper.paper_id for row in rows})
     return SessionPage(
-        items=[_session_summary(row, grades.get(row.Paper.paper_id, [])) for row in rows],
+        items=[session_summary(row, grades.get(row.Paper.paper_id, [])) for row in rows],
         total=db.scalar(count),
         limit=limit,
         offset=offset,
@@ -819,7 +830,7 @@ def reviews(session_id: UUID, db: Session = db_dependency):
     )
 
 
-def _result_task(score, entry, revision, task, decision) -> ResultTask:
+def result_task(score, entry, revision, task, decision) -> ResultTask:
     automatic = score_view(score)
     automatic_payload = automatic.result.value
     dimensions = (
@@ -878,7 +889,7 @@ def result(session_id: UUID, response: Response, db: Session = db_dependency):
         raise HTTPException(status_code=404, detail="Session not found")
     response.headers["Cache-Control"] = "no-store"
     grades = frozen_paper_grades(db, {row.Paper.paper_id})
-    summary = _session_summary(row, grades.get(row.Paper.paper_id, [])).model_dump()
+    summary = session_summary(row, grades.get(row.Paper.paper_id, [])).model_dump()
     final = row.FinalScoreResult
     if final is None:
         return ResultView(**summary)
@@ -889,5 +900,5 @@ def result(session_id: UUID, response: Response, db: Session = db_dependency):
         result_id=final.result_id,
         manifest_id=final.manifest_id,
         paper_score=paper_view(reviewed or automatic),
-        tasks=[_result_task(*task_row) for task_row in formal_task_rows(db, automatic, reviewed)],
+        tasks=[result_task(*task_row) for task_row in formal_task_rows(db, automatic, reviewed)],
     )

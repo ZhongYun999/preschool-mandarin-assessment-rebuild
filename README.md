@@ -184,6 +184,17 @@ Speaking 正式评价 Worker 独立核验 `speaking-input-v1`，将完整有序�
 
 `ready` 表示已固化。整卷成绩字段为 `automatic_total_score`、`final_total_score`、`final_total_score_percent`、`final_level` 和 `task_type_scores`。未固化的分数、旧版本未保存的指标及不适用题型均返回 `null`；五类题型逐项读取已保存的 `task_type_summaries`。
 
+#### 导出成绩工作簿及播放录音
+
+`POST /teacher/sessions/export.xlsx` 使用教师登录 Cookie 和 `X-CSRF-Token`。JSON 请求二选一：
+
+- `{"session_ids":["<Session UUID>"]}` 导出指定场次，未知 ID 返回 404。
+- `{"filters":{"assessment_grade_level":"中班","status":"COMPLETED"}}` 按成绩列表的筛选条件导出全部匹配项；`{"filters":{}}` 表示无筛选。请求不接受分页字段。
+
+下载包含「成绩总表」和「单题明细」两张表。未封卷只列冻结题目，已封卷可列受教师复核证据权限保护的作答、可信转录及评价。分数、评分维度和采用方式在正式结果固化后提供。无法完整写入 Excel 的单元格返回 422 和行号、列名。从 XLSX 打开录音链接时仍须在同一部署站点登录教师账号。
+
+部署配置 `VNEXT_RESULT_EXPORT_BASE_URL` 为教师浏览器可访问的可信 HTTP(S) 基地址，可包含反向代理路径前缀，例如 `https://assessment.example.org`。当文件中需要录音链接而部署地址缺失或无效时返回 503。Excel 生成时只写入链接。教师点击链接后，`GET /teacher/sessions/{session_id}/reviews/{task_id}/evidence/recording` 校验封卷归属、录音身份和文件摘要。跟读及问答返回原录音；对话及口语表达按冻结顺序解码为 48 kHz 双声道 PCM WAV。合并需要由服务进程访问现有 FFmpeg，临时文件在请求结束时清理。
+
 ### 受测者档案与施测 Session
 
 教师和管理员使用同一登录 Cookie，写请求须附带 `X-CSRF-Token`。

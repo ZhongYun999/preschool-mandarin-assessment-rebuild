@@ -13,13 +13,13 @@ from zlib import error as CompressionError
 from defusedxml.common import DefusedXmlException
 from openpyxl import Workbook, load_workbook
 from openpyxl.utils import get_column_letter
-from openpyxl.utils.exceptions import IllegalCharacterError, InvalidFileException
+from openpyxl.utils.exceptions import InvalidFileException
 from pydantic import TypeAdapter, ValidationError
 
 from app.participants.models import Participant
 from app.participants.schemas import ParticipantCreate, RequiredText
+from app.spreadsheets import write_cell
 
-XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 COLUMNS = {
     "participant_code": "儿童编号",
     "name": "姓名",
@@ -49,12 +49,6 @@ class ImportData:
     issues: list[Issue] = field(default_factory=list)
 
 
-class UnrepresentableCell(ValueError):
-    def __init__(self, row: int, field: str):
-        self.issue = Issue(row, field, "unrepresentable_cell", "该文本无法完整写入 XLSX 单元格")
-        super().__init__(self.issue.message)
-
-
 def write_xlsx(profiles: Iterable[Participant] = ()) -> bytes:
     with closing(Workbook()) as workbook:
         sheet = workbook.active
@@ -69,23 +63,7 @@ def write_xlsx(profiles: Iterable[Participant] = ()) -> bytes:
 
         for row, profile in enumerate(profiles, start=2):
             for column, field_name in enumerate(COLUMNS, start=1):
-                value = getattr(profile, field_name)
-                if value is None or value == "":
-                    continue
-                if isinstance(value, str) and (
-                    len(value.encode("utf-16-le")) > 2 * 32767
-                    or "\ufffe" in value
-                    or "\uffff" in value
-                ):
-                    # Excel cells must fit in 32767 UTF-16 units and be representable in XML.
-                    raise UnrepresentableCell(row, field_name)
-                try:
-                    cell = sheet.cell(row, column, value)
-                except IllegalCharacterError:
-                    raise UnrepresentableCell(row, field_name) from None
-                if isinstance(value, str):
-                    # Keep literal text, including strings openpyxl would classify as formulas.
-                    cell.data_type = "s"
+                write_cell(sheet, row, column, field_name, getattr(profile, field_name))
 
         output = BytesIO()
         workbook.save(output)

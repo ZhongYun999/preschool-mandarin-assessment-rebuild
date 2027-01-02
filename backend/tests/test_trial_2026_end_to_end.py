@@ -23,6 +23,7 @@ from test_dialogue_worker import drain
 from test_iflytek_ise import FakeSocket, response_xml
 from test_qa_acoustic import pcm
 from test_qa_formal_text_contract import RESULT as QA_RESULT
+from test_result_export import BASE_URL, assert_final_workbook, assert_pending_workbook
 from test_speaking_submission import finish as finish_speaking
 from test_speaking_submission import policy
 from test_speaking_text_evaluation import RESULT as SPEAKING_RESULT
@@ -565,6 +566,12 @@ def assert_review_materials(db, client, endpoint, initial, headers, old_submissi
         file.write_bytes(b"bad audio bytes")
         try:
             assert client.get(url, headers=AUTH).status_code == 404
+            assert (
+                client.get(
+                    review_url(endpoint, initial["tasks"][8]) + "/recording", headers=AUTH
+                ).status_code
+                == 404
+            )
             file.unlink()
             response = client.get(url, headers=AUTH)
             assert response.status_code == 404 and str(file) not in response.text
@@ -579,6 +586,7 @@ def assert_review_materials(db, client, endpoint, initial, headers, old_submissi
 def test_trial_2026_complete_assessment(db, bank, client, providers, monkeypatch, grade, tmp_path):
     if grade == "大班":
         monkeypatch.setenv("TRIAL_2026_SPEAKING_TEXT_MODEL", "deepseek-flash")
+    monkeypatch.setenv("VNEXT_RESULT_EXPORT_BASE_URL", BASE_URL)
     images = review_fixture_images(db, tmp_path, monkeypatch)
     paper, version = make_draft(db, bank, grade, dialogue_rounds=2, review_images=images)
     published = ok(
@@ -714,6 +722,8 @@ def test_trial_2026_complete_assessment(db, bank, client, providers, monkeypatch
             "PROCESS_ASR",
         ]
 
+    if grade == "中班":
+        assert_pending_workbook(client, sid)
     providers.formal = True
     worker = build_evaluation_worker(db)
     if grade == "小班":
@@ -801,6 +811,7 @@ def test_trial_2026_complete_assessment(db, bank, client, providers, monkeypatch
         initial_evidence = stored_evidence(session)
     assert_review_materials(db, client, endpoint, initial, headers, old_submission)
     if grade == "中班":
+        assert_pending_workbook(client, sid, source="正式 ASR")
         assert not ok(client.get(endpoint + "/result", headers=AUTH))["ready"]
         assert not ok(client.get(root, headers=headers))["final_result_available"]
         selected = [row for row in initial["tasks"] if row["review_status"] == "PENDING"]
@@ -889,6 +900,10 @@ def test_trial_2026_complete_assessment(db, bank, client, providers, monkeypatch
         assert confirm["review_decision"]["revision"] == 1
     assert len(task_calls) == len(set(task_calls)) == 10
     assert paper_calls == [10] * (5 if grade == "中班" else 1)
+    complete_repetition_url = assert_final_workbook(db, client, final, headers, grade=grade)
+    rep_evidence = ok(client.get(review_url(endpoint, flow["tasks"][5]), headers=AUTH))
+    original = client.get(rep_evidence["answer"]["recording"]["url"], headers=AUTH)
+    assert client.get(complete_repetition_url, headers=AUTH).content == original.content
     assert not any(
         secret in str(final)
         for secret in ("input_refs", "reference_answer", "system_prompt", "合成语音的转写")
