@@ -17,7 +17,8 @@ from app.api.teacher_auth import require_teacher
 from app.api.teacher_scoring import SessionPage, readonly_snapshot, session_page
 from app.participants.models import Participant
 from app.participants.schemas import ParticipantCreate, ProfileFields, ProfileText, RequiredText
-from app.participants.xlsx import XLSX_MEDIA_TYPE, Issue, UnrepresentableCell, read_xlsx, write_xlsx
+from app.participants.xlsx import Issue, read_xlsx, write_xlsx
+from app.spreadsheets import XLSX_MEDIA_TYPE, UnrepresentableCell
 
 router = APIRouter(prefix="/teacher/participants", dependencies=[Depends(require_teacher)])
 db_dependency = Depends(get_db)
@@ -201,7 +202,13 @@ def export_participants(db: Session = db_dependency, filters=filters_dependency)
         content = write_xlsx(profiles)
     except UnrepresentableCell as exc:
         raise HTTPException(
-            422, detail={"code": "invalid_excel", "issues": [jsonable_encoder(exc.issue)]}
+            422,
+            detail={
+                "code": "invalid_excel",
+                "issues": [
+                    jsonable_encoder(Issue(exc.row, exc.field, "unrepresentable_cell", str(exc)))
+                ],
+            },
         ) from None
     return _xlsx_response(content, "participants.xlsx")
 
@@ -241,4 +248,4 @@ def participant_sessions(
     readonly_snapshot(db)
     _participant(db, participant_id)
     response.headers["Cache-Control"] = "no-store"
-    return session_page(db, participant_id=participant_id, status=None, limit=limit, offset=offset)
+    return session_page(db, participant_id=participant_id, limit=limit, offset=offset)

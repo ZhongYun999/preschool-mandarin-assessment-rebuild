@@ -31,7 +31,9 @@ from app.evaluation.identity import InputIdentityConflict
 from app.evaluation.models import EvaluationJob, RawEvaluation
 from app.evaluation.source_identity import recording_input
 from app.evaluation.speaking_asr_models import SpeakingFormalASROperation
+from app.media.audio_inspection import AudioError
 from app.media.recording import Recording
+from app.media.recording_merge import merge_recordings
 from app.media.recording_store import RecordingStore
 from app.papers.paper import PaperEntry
 from app.scoring.models import AutomaticTaskScore
@@ -231,7 +233,7 @@ def _recording_view(base, recording_id):
     return RecordingView(recording_id=recording_id, url=f"{base}/recordings/{recording_id}")
 
 
-def _transcript(source, status, value):
+def transcript_view(source, status, value):
     if status in ("TEXT", "TRANSCRIBED") and isinstance(value, str) and value.strip():
         return TranscriptView(source=source, status="TEXT", text=value)
     if status in ("NO_TEXT", "NO_RECOGNIZED_SPEECH") and value is None:
@@ -239,19 +241,26 @@ def _transcript(source, status, value):
     return None
 
 
-def _ready_evaluations(db, task):
-    return db.execute(
+def ready_evaluation_query():
+    return (
         select(EvaluationJob, RawEvaluation)
         .join(RawEvaluation, RawEvaluation.job_id == EvaluationJob.job_id)
         .where(
-            EvaluationJob.submission_id == task.submission.submission_id,
-            EvaluationJob.paper_entry_id == task.entry.paper_entry_id,
             EvaluationJob.status == "READY",
             RawEvaluation.status == "READY",
             RawEvaluation.input_fingerprint == EvaluationJob.input_fingerprint,
             RawEvaluation.input_refs == EvaluationJob.input_refs,
         )
         .order_by(EvaluationJob.requirement_index)
+    )
+
+
+def _ready_evaluations(db, task):
+    return db.execute(
+        ready_evaluation_query().where(
+            EvaluationJob.submission_id == task.submission.submission_id,
+            EvaluationJob.paper_entry_id == task.entry.paper_entry_id,
+        )
     ).all()
 
 
@@ -296,6 +305,10 @@ def _qa_transcript(db, submission, rows):
         identity = recording_input(db, submission)
     except InputIdentityConflict:
         return None
+    return qa_transcript_from_evidence(identity, rows)
+
+
+def qa_transcript_from_evidence(identity, rows):
     for job, raw in rows:
         if (job.requirement["source"], job.requirement["version"]) != (
             asr_contract.SOURCE,
@@ -304,7 +317,7 @@ def _qa_transcript(db, submission, rows):
             continue
         refs = raw.input_refs.get("dependencies", {})
         if all(refs.get(k) == identity[k] for k in ("recording_id", "sha256", "media_type")):
-            return _transcript("FORMAL_ASR", raw.payload.get("status"), raw.payload.get("text"))
+            return transcript_view("FORMAL_ASR", raw.payload.get("status"), raw.payload.get("text"))
     return None
 
 
@@ -344,13 +357,13 @@ def _speaking_transcripts(db, task):
             and result.recording_id == recording_id
             and result.audio_input["position"] == item["position"]
         ):
-            transcript = _transcript(
+            transcript = transcript_view(
                 "FORMAL_ASR", result.result.get("status"), result.result.get("text")
             )
         else:
             attempt = process.get(UUID(item["asr_operation_id"]))
             transcript = (
-                _transcript("PROCESS_ASR", attempt.semantic, attempt.transcript)
+                transcript_view("PROCESS_ASR", attempt.semantic, attempt.transcript)
                 if attempt
                 and (attempt.segment_id, attempt.recording_id, attempt.sha256)
                 == (segment_id, recording_id, item["sha256"])
@@ -422,7 +435,7 @@ def _answer(db, task, rows, base):
                         source=turn["source"],
                         replay_count=turn["replay_count"],
                         recording=_recording_view(base, turn["recording_id"]),
-                        transcript=_transcript(
+                        transcript=transcript_view(
                             "PROCESS_ASR", turn["asr"]["semantic"], turn["asr"]["transcript"]
                         ),
                     )
@@ -492,34 +505,19 @@ def review_evidence(
     )
 
 
-def _frozen_recording(task, recording_id):
-    inputs = task.submission.inputs
-    match task.revision.task_type:
+def frozen_recordings(task_type: str, inputs: dict):
+    match task_type:
         case "repetition" | "qa":
-            candidates = (inputs,)
+            return (inputs,)
         case "dialogue":
-            candidates = inputs["turns"]
+            return inputs["turns"]
         case "speaking":
-            candidates = inputs["segments"]
+            return inputs["segments"]
         case _:
-            candidates = ()
-    return next((item for item in candidates if item["recording_id"] == str(recording_id)), None)
+            return ()
 
 
-@router.get("/recordings/{recording_id}")
-def review_recording(
-    session_id: UUID,
-    task_id: UUID,
-    recording_id: UUID,
-    db: Session = db_dependency,
-    store: RecordingStore = store_dependency,
-):
-    db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
-    task = _closed_task(db, session_id, task_id)
-    frozen = _frozen_recording(task, recording_id)
-    if frozen is None:
-        raise HTTPException(404, "Recording not selected for review")
-    row = db.get(Recording, recording_id)
+def _checked_recording(task: ClosedTask, frozen: dict, row: Recording | None):
     if (
         row is None
         or row.status != "SAVED"
@@ -534,10 +532,76 @@ def review_recording(
         or not _AUDIO_TYPE.fullmatch(row.media_type)
     ):
         raise HTTPException(404, "Recording unavailable")
-    ref, digest, media_type = row.storage_ref, row.sha256, row.media_type
-    db.rollback()
+    return row.storage_ref, row.sha256, row.media_type
+
+
+def _original_recording(store, source):
+    ref, digest, media_type = source
     try:
         data = store.read(ref, digest)
     except (ValueError, OSError):
         raise HTTPException(404, "Recording unavailable") from None
     return Response(data, media_type=media_type, headers=_PRIVATE_HEADERS)
+
+
+@router.get("/recordings/{recording_id}")
+def review_recording(
+    session_id: UUID,
+    task_id: UUID,
+    recording_id: UUID,
+    db: Session = db_dependency,
+    store: RecordingStore = store_dependency,
+):
+    db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+    task = _closed_task(db, session_id, task_id)
+    frozen = next(
+        (
+            item
+            for item in frozen_recordings(task.revision.task_type, task.submission.inputs)
+            if item["recording_id"] == str(recording_id)
+        ),
+        None,
+    )
+    if frozen is None:
+        raise HTTPException(404, "Recording not selected for review")
+    source = _checked_recording(task, frozen, db.get(Recording, recording_id))
+    db.rollback()
+    return _original_recording(store, source)
+
+
+@router.get("/recording", name="complete_review_recording")
+def complete_review_recording(
+    session_id: UUID,
+    task_id: UUID,
+    db: Session = db_dependency,
+    store: RecordingStore = store_dependency,
+):
+    db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+    task = _closed_task(db, session_id, task_id)
+    task_type = task.revision.task_type
+    frozen = frozen_recordings(task_type, task.submission.inputs)
+    if not frozen:
+        raise HTTPException(404, "Recording not selected for review")
+    ids = [UUID(item["recording_id"]) for item in frozen]
+    recordings = {
+        row.recording_id: row
+        for row in db.scalars(select(Recording).where(Recording.recording_id.in_(ids)))
+    }
+    sources = [
+        _checked_recording(task, item, recordings.get(recording_id))
+        for item, recording_id in zip(frozen, ids, strict=True)
+    ]
+    db.rollback()
+    if task_type in ("repetition", "qa"):
+        return _original_recording(store, sources[0])
+    try:
+        audio = merge_recordings(store, ((ref, digest) for ref, digest, _ in sources))
+    except AudioError as exc:
+        if exc.code in ("AUDIO_MISSING", "AUDIO_DIGEST_MISMATCH"):
+            raise HTTPException(404, "Recording unavailable") from None
+        if exc.code == "AUDIO_RESOURCE_LIMIT":
+            raise HTTPException(503, detail={"code": exc.code}) from None
+        raise HTTPException(503, "Recording conversion unavailable") from None
+    except OSError:
+        raise HTTPException(404, "Recording unavailable") from None
+    return Response(audio, media_type="audio/wav", headers=_PRIVATE_HEADERS)
