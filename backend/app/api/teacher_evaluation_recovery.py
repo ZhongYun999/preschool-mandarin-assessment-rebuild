@@ -213,7 +213,7 @@ def evaluation_status(
     db.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
     owner = _owner(db, session_id)
     query = _job_rows(session_id)
-    if owner.status == "IN_PROGRESS":
+    if owner.status in ("IN_PROGRESS", "TERMINATED"):
         query = query.join(Attempt, Attempt.attempt_id == Submission.attempt_id).where(
             SessionTask.current_attempt_id == Submission.attempt_id, Attempt.status == "SEALED"
         )

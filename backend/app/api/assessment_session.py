@@ -194,7 +194,7 @@ def session_state(
         session_id=owner.session_id,
         paper_id=owner.paper_id,
         status=owner.status,
-        input_closed=owner.status != "IN_PROGRESS",
+        input_closed=owner.status in ("INPUT_CLOSED", "COMPLETED"),
         final_result_available=final_exists,
         allowed_actions=["CLOSE_SESSION"] if can_close else [],
         tasks=tasks,

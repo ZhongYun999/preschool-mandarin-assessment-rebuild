@@ -9,6 +9,7 @@ from app.api.assessment_session import router as assessment_router
 from app.api.auth import router as auth_router
 from app.api.teacher_api import router as teacher_router
 from app.api.teacher_assessment import router as teacher_assessment_router
+from app.api.teacher_assessment import session_router as teacher_session_router
 from app.api.teacher_evaluation_recovery import router as teacher_evaluation_recovery_router
 from app.api.teacher_llm_provider import router as teacher_llm_provider_router
 from app.api.teacher_papers import router as teacher_papers_router
@@ -32,6 +33,7 @@ app.include_router(teacher_review_router)
 app.include_router(teacher_review_evidence_router)
 app.include_router(teacher_evaluation_recovery_router)
 app.include_router(teacher_assessment_router)
+app.include_router(teacher_session_router)
 app.include_router(assessment_router)
 app.include_router(assessment_operations_router)
 app.include_router(repetition_router)

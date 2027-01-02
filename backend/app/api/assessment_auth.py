@@ -28,7 +28,10 @@ def _check_access(
         )
     digest = hashlib.sha256(credentials.credentials.encode("ascii")).digest()
     found = db.scalar(
-        select(SessionCredential.credential_id).where(
+        select(SessionCredential.credential_id)
+        .join(AssessmentSession, AssessmentSession.session_id == SessionCredential.session_id)
+        .where(
+            AssessmentSession.status != "TERMINATED",
             SessionCredential.session_id == session_id,
             SessionCredential.token_digest == digest,
             SessionCredential.revoked_at.is_(None),
@@ -73,7 +76,7 @@ def confirm_write_access(db: Session, session_id: UUID, credential_id: UUID) -> 
     """Serialize authorization with issuance and revocation in the business transaction."""
     owner = db.scalar(
         select(AssessmentSession.session_id)
-        .where(AssessmentSession.session_id == session_id)
+        .where(AssessmentSession.session_id == session_id, AssessmentSession.status != "TERMINATED")
         .with_for_update()
     )
     credential = (
